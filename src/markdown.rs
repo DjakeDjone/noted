@@ -389,7 +389,9 @@ impl Builder<'_> {
     }
 
     fn link(&mut self, link: OpenLink) {
-        let Some(child) = link.child else { return };
+        // An image without alt text still shows; an empty link stays as typed.
+        let empty = link.image.then(|| link.range.start + 2..link.range.start + 2);
+        let Some(child) = link.child.or(empty) else { return };
         self.hide(link.range.start..child.start, link.range.clone(), "");
         self.hide(child.end..link.range.end, link.range.clone(), "");
         if link.image {
@@ -682,6 +684,9 @@ mod tests {
         assert_eq!(shown(src, Some(0)), ["a b c d e f i *j"]);
         assert_eq!(shown("***x***", None), ["x"]);
         assert_eq!(shown("![alt](a.png)", None), ["alt"]);
+        assert_eq!(shown("![](a.png)", None), [""]);
+        assert_eq!(shown("![](a.png)", Some(0)), ["![](a.png)"]);
+        assert_eq!(parse("![](a.png)").lines[0].images, ["a.png"]);
     }
 
     #[test]
