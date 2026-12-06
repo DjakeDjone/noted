@@ -54,9 +54,20 @@ pub struct Line {
     pub indent: usize,
     /// The list marker on this line and its source offset.
     pub marker: Option<(Marker, usize)>,
-    pub images: Vec<String>,
+    pub images: Vec<Image>,
     spans: Vec<(Range<usize>, Style)>,
     hides: Vec<Hide>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Image {
+    /// All of `![alt](target)`.
+    pub range: Range<usize>,
+    pub target: String,
+    /// Width from `![alt|300](target)`, the syntax Obsidian uses.
+    pub width: Option<f32>,
+    /// Where the width is written: `|300`, or an empty range after the alt text.
+    pub width_range: Range<usize>,
 }
 
 #[derive(Clone, Debug)]
@@ -391,13 +402,23 @@ impl Builder<'_> {
     fn link(&mut self, link: OpenLink) {
         // An image without alt text still shows; an empty link stays as typed.
         let empty = link.image.then(|| link.range.start + 2..link.range.start + 2);
-        let Some(child) = link.child.or(empty) else { return };
+        let Some(mut child) = link.child.or(empty) else { return };
+        let mut width = None;
+        let mut width_range = child.end..child.end;
+        if let Some(pipe) = self.src[child.clone()].rfind('|').filter(|_| link.image) {
+            let pipe = child.start + pipe;
+            if let Ok(pixels) = self.src[pipe + 1..child.end].parse::<u16>() {
+                width = Some(f32::from(pixels));
+                width_range = pipe..child.end;
+                child.end = pipe;
+            }
+        }
         self.hide(link.range.start..child.start, link.range.clone(), "");
         self.hide(child.end..link.range.end, link.range.clone(), "");
         if link.image {
             self.style(&child, |style| style.muted = true);
             let ix = self.line_at(link.range.start);
-            self.doc.lines[ix].images.push(link.target);
+            self.doc.lines[ix].images.push(Image { range: link.range, target: link.target, width, width_range });
         } else {
             self.style(&child, |style| style.link = true);
             self.doc.links.push(Link {
@@ -686,7 +707,13 @@ mod tests {
         assert_eq!(shown("![alt](a.png)", None), ["alt"]);
         assert_eq!(shown("![](a.png)", None), [""]);
         assert_eq!(shown("![](a.png)", Some(0)), ["![](a.png)"]);
-        assert_eq!(parse("![](a.png)").lines[0].images, ["a.png"]);
+        assert_eq!(shown("![alt|300](a.png)", None), ["alt"]);
+        assert_eq!(shown("![a|b](a.png)", None), ["a|b"]);
+        let image = |src| parse(src).lines[0].images[0].clone();
+        let plain = Image { range: 0..10, target: "a.png".into(), width: None, width_range: 2..2 };
+        assert_eq!(image("![](a.png)"), plain);
+        assert_eq!(image("x ![a|300](b)").width, Some(300.));
+        assert_eq!(image("x ![a|300](b)").width_range, 5..9);
     }
 
     #[test]

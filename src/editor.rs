@@ -145,6 +145,17 @@ struct Drag {
     over: usize,
     /// Whether the press began on the selection, which then follows the mouse.
     moving: bool,
+    /// The markdown of an image being moved, which lands on a line of its own.
+    image: Option<Range<usize>>,
+}
+
+/// An image being resized by its handle.
+struct Resize {
+    line: usize,
+    image: usize,
+    /// Where the mouse would be with the image zero pixels wide.
+    from: Pixels,
+    width: Pixels,
 }
 
 pub struct Editor {
@@ -163,6 +174,7 @@ pub struct Editor {
     /// Whether the next edit may join the previous undo step.
     merge: bool,
     drag: Option<Drag>,
+    resize: Option<Resize>,
     over_link: bool,
     autoscroll: bool,
     caret_bounds: Option<Bounds<Pixels>>,
@@ -256,6 +268,7 @@ impl Editor {
             redo: Vec::new(),
             merge: false,
             drag: None,
+            resize: None,
             over_link: false,
             autoscroll: false,
             caret_bounds: None,
@@ -309,6 +322,7 @@ impl Editor {
         self.marked = None;
         self.goal_x = None;
         self.drag = None;
+        self.resize = None;
         self.autoscroll = false;
         self.flash = None;
         self.restart_blink(cx);
@@ -1047,6 +1061,71 @@ impl Editor {
         }
     }
 
+    /// Copies dropped image files beside the note and links them where they were dropped.
+    fn drop_files(&mut self, paths: &[PathBuf], position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.field.is_some() {
+            return;
+        }
+        let (offset, _) = self.offset_at(position, window);
+        self.select(offset, offset, cx);
+        for path in paths {
+            let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            let svg = path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("svg"));
+            if !svg && image::ImageFormat::from_path(path).is_err() {
+                cx.emit(EditorEvent::Failed(format!("“{name}” isn't an image")));
+                continue;
+            }
+            match fs::read(path) {
+                Ok(bytes) => self.add_image(&name, &bytes, cx),
+                Err(error) => cx.emit(EditorEvent::Failed(format!("Can't read “{name}”: {error}"))),
+            }
+        }
+    }
+
+    fn line_start(&self, offset: usize) -> usize {
+        self.doc.lines[self.doc.line_at(offset)].start
+    }
+
+    /// Moves an image's markdown onto its own line before the line starting at `to`, or at the end, as one undo step.
+    /// An image alone on its line takes the line with it. Dropped on its own line, it's a click, which
+    /// selects the image's markdown: shown for editing, and removed by Delete.
+    fn move_image(&mut self, image: Range<usize>, to: usize, cx: &mut Context<Self>) {
+        let line = &self.doc.lines[self.doc.line_at(image.start)];
+        let from = match line.start == image.start && line.end == image.end {
+            true if image.end < self.text.len() => image.start..image.end + 1,
+            true if image.start > 0 => image.start - 1..image.end, // the last line
+            _ => image.clone(),
+        };
+        if (line.start..=from.end).contains(&to) {
+            self.select(image.start, image.end, cx);
+            self.autoscroll = false;
+            return;
+        }
+        let markdown = match to == self.text.len() && !self.text.ends_with('\n') {
+            true => format!("\n{}", &self.text[image]),
+            false => format!("{}\n", &self.text[image]),
+        };
+        // The caret goes after the image so its syntax stays hidden.
+        if to < from.start {
+            let new = format!("{markdown}{}", &self.text[to..from.start]);
+            self.step(to..from.end, &new, (to + markdown.len(), to + markdown.len()), cx);
+        } else {
+            let new = format!("{}{markdown}", &self.text[from.end..to]);
+            let caret = to - from.len() + markdown.len();
+            self.step(from.start..to, &new, (caret, caret), cx);
+        }
+    }
+
+    /// Writes an image's width into its alt text as `|300`, as one undo step.
+    fn set_width(&mut self, line: usize, image: usize, width: Pixels, cx: &mut Context<Self>) {
+        let Some(image) = self.doc.lines.get(line).and_then(|line| line.images.get(image)) else { return };
+        let range = image.width_range.clone();
+        let new = format!("|{}", f32::from(width).round());
+        let shift = |offset: usize| if offset >= range.end { offset + new.len() - range.len() } else { offset };
+        self.step(range.clone(), &new, (shift(self.anchor), shift(self.head)), cx);
+        self.autoscroll = false;
+    }
+
     // Mouse
 
     /// The source offset nearest to a point, and whether the point is on the text itself.
@@ -1090,13 +1169,14 @@ impl Editor {
         let (offset, on_text) = self.offset_at(event.position, window);
         let selection = self.selection();
         if event.click_count == 1 && !event.modifiers.shift && on_text && selection.contains(&offset) {
-            self.drag = Some(Drag { before: (self.anchor, self.head), link: None, over: offset, moving: true });
+            let before = (self.anchor, self.head);
+            self.drag = Some(Drag { before, link: None, over: offset, moving: true, image: None });
             return;
         }
         let link = self
             .link_at(event.position, event.modifiers, window)
             .filter(|_| event.click_count == 1 && !event.modifiers.shift);
-        self.drag = Some(Drag { before: (self.anchor, self.head), link, over: offset, moving: false });
+        self.drag = Some(Drag { before: (self.anchor, self.head), link, over: offset, moving: false, image: None });
         self.goal_x = None;
         let line = &self.doc.lines[self.doc.line_at(offset)];
         match event.click_count {
@@ -1116,8 +1196,27 @@ impl Editor {
     }
 
     fn mouse_move(&mut self, event: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.drag.is_some() {
-            let (offset, _) = self.offset_at(event.position, window);
+        let column = self.column(window);
+        if let Some(resize) = &mut self.resize {
+            resize.width = (event.position.x - resize.from).clamp(px(32.), column);
+            return cx.notify();
+        }
+        if let Some(drag) = &self.drag {
+            let (mut offset, _) = self.offset_at(event.position, window);
+            // An image lands before the line under the mouse, or after it from the line's lower half.
+            if drag.image.is_some() {
+                let ix = self.doc.line_at(offset);
+                let next = self.doc.lines.get(ix + 1);
+                let padding = if next.is_none() && self.field.is_none() { BOTTOM } else { px(0.) };
+                let below = self.list.bounds_for_item(ix).is_some_and(|line| {
+                    event.position.y > line.top() + (line.size.height - padding) / 2.
+                });
+                offset = match (below, next) {
+                    (false, _) => self.doc.lines[ix].start,
+                    (true, Some(next)) => next.start,
+                    (true, None) => self.text.len(),
+                };
+            }
             if let Some(drag) = self.drag.as_mut().filter(|drag| drag.over != offset) {
                 drag.over = offset;
                 if drag.moving {
@@ -1136,7 +1235,13 @@ impl Editor {
     }
 
     fn mouse_up(&mut self, event: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(resize) = self.resize.take() {
+            return self.set_width(resize.line, resize.image, resize.width, cx);
+        }
         let Some(drag) = self.drag.take() else { return };
+        if let Some(image) = drag.image {
+            return self.move_image(image, drag.over, cx);
+        }
         if drag.moving {
             let to = self.clamp(drag.over);
             let selection = self.selection();
@@ -1380,10 +1485,11 @@ impl Editor {
         let images: Vec<_> = line
             .images
             .iter()
-            .filter(|path| !path.contains("://"))
-            .map(|path| self.directory.join(path.replace("%20", " ")))
-            .filter(|path| path.is_file())
-            .map(|path| {
+            .enumerate()
+            .filter(|(_, image)| !image.target.contains("://"))
+            .map(|(n, image)| (n, image, self.directory.join(image.target.replace("%20", " "))))
+            .filter(|(_, _, path)| path.is_file())
+            .map(|(n, image, path)| {
                 // gpui keeps an image's full height when its width is limited, so size it here.
                 let resource = Resource::Path(path.clone().into());
                 let loaded = window.use_asset::<ImgResourceLoader>(&resource, cx);
@@ -1391,10 +1497,65 @@ impl Editor {
                     let size = image.size(0);
                     (i32::from(size.width) as f32, i32::from(size.height) as f32)
                 });
-                let scale = (f32::from(column) / width).min(440. / height).min(1.);
-                div()
-                    .py(px(8.))
-                    .child(img(path).w(px(width * scale)).h(px(height * scale)).rounded(px(8.)))
+                let resizing = self.resize.as_ref().filter(|resize| (resize.line, resize.image) == (ix, n));
+                let chosen = resizing.map(|resize| f32::from(resize.width)).or(image.width);
+                let scale = match chosen {
+                    Some(chosen) => chosen.min(f32::from(column)) / width,
+                    None => (f32::from(column) / width).min(440. / height).min(1.),
+                };
+                let shown = px(width * scale);
+                let range = image.range.clone();
+                let selected = self.selection() == range;
+                div().py(px(8.)).child(
+                    div()
+                        .group("image")
+                        .relative()
+                        .w(shown)
+                        .h(px(height * scale))
+                        .cursor(CursorStyle::OpenHand)
+                        .child(img(path).size_full().rounded(px(8.)))
+                        .when(selected, |this| {
+                            let outline = div().absolute().inset_0().rounded(px(8.)).border_2();
+                            this.child(outline.border_color(theme::accent()))
+                        })
+                        // Pressing the image selects its markdown, which then drags like any selection.
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                                cx.stop_propagation();
+                                window.focus(&this.focus);
+                                let over = this.line_start(this.offset_at(event.position, window).0);
+                                let before = (this.anchor, this.head);
+                                let image = Some(range.clone());
+                                this.drag = Some(Drag { before, link: None, over, moving: true, image });
+                                this.select(range.start, range.end, cx);
+                                this.autoscroll = false;
+                            }),
+                        )
+                        .child(
+                            div()
+                                .absolute()
+                                .right(px(-5.))
+                                .bottom(px(-5.))
+                                .size(px(14.))
+                                .rounded_full()
+                                .border_2()
+                                .border_color(theme::background())
+                                .bg(theme::accent())
+                                .cursor(CursorStyle::ResizeLeftRight)
+                                .opacity(if resizing.is_some() { 1. } else { 0. })
+                                .group_hover("image", |style| style.opacity(1.))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                                        cx.stop_propagation();
+                                        let from = event.position.x - shown;
+                                        this.resize = Some(Resize { line: ix, image: n, from, width: shown });
+                                        cx.notify();
+                                    }),
+                                ),
+                        ),
+                )
             })
             .collect();
 
@@ -1686,6 +1847,9 @@ impl Render for Editor {
             .on_mouse_move(cx.listener(Self::mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::mouse_up))
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                this.drop_files(paths.paths(), window.mouse_position(), window, cx);
+            }))
             .child(list(self.list.clone(), cx.processor(Self::render_line)).size_full())
             .child(
                 canvas(
@@ -1783,6 +1947,41 @@ mod tests {
             assert_eq!(editor.text, "![](a%20b.png)![](a%20b.png)");
         });
         assert_eq!(std::fs::read(folder.join("a b.png")).unwrap(), b"one");
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[gpui::test]
+    fn dropped_images_are_linked_and_resized(cx: &mut TestAppContext) {
+        let folder = std::env::temp_dir().join(format!("noted-test-{}-drop", std::process::id()));
+        std::fs::create_dir_all(folder.join("note")).unwrap();
+        std::fs::write(folder.join("a.png"), b"png").unwrap();
+        std::fs::write(folder.join("b.txt"), b"text").unwrap();
+        let (editor, cx) = open(cx, "");
+        editor.update_in(cx, |editor, window, cx| {
+            editor.set_directory(folder.join("note"));
+            let paths = [folder.join("a.png"), folder.join("b.txt")];
+            editor.drop_files(&paths, gpui::point(px(0.), px(0.)), window, cx);
+            assert_eq!(editor.text, "![](a.png)"); // not the text file
+            editor.set_width(0, 0, px(300.), cx);
+            assert_eq!(editor.text, "![|300](a.png)");
+            editor.set_width(0, 0, px(120.4), cx);
+            assert_eq!(editor.text, "![|120](a.png)");
+        });
+        assert_eq!(std::fs::read(folder.join("note/a.png")).unwrap(), b"png");
+        editor.update(cx, |editor, cx| {
+            let mut moved = |text: &str, image: std::ops::Range<usize>, to: usize| {
+                editor.open(text.into(), PathBuf::new(), cx);
+                editor.move_image(image, to, cx);
+                editor.text.clone()
+            };
+            assert_eq!(moved("a\n![](x)\nb c\nd", 2..8, 13), "a\nb c\n![](x)\nd");
+            assert_eq!(moved("a b\n![](x)", 4..10, 0), "![](x)\na b");
+            assert_eq!(moved("a ![](x)b\nc", 2..8, 10), "a b\n![](x)\nc");
+            assert_eq!(moved("a\n![](x)\nb", 2..8, 10), "a\nb\n![](x)"); // to the end
+            assert_eq!(moved("![](x)\n![](y)", 0..6, 13), "![](y)\n![](x)"); // below a last image
+            assert_eq!(moved("a\n![](x)\nb", 2..9, 2), "a\n![](x)\nb"); // its own line: a click
+            assert_eq!(editor.reveal, Some(2..9)); // selected, with its markdown shown
+        });
         std::fs::remove_dir_all(folder).unwrap();
     }
 
