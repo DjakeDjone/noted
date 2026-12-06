@@ -210,6 +210,10 @@ impl Workspace {
                     cx.notify();
                 }
             }
+            EditorEvent::Failed(message) => {
+                self.fail(message.clone());
+                cx.notify();
+            }
         }
     }
 

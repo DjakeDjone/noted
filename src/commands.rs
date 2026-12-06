@@ -2,7 +2,7 @@
 
 use crate::{
     NewNote, NextNote, OpenPath, PreviousNote, Quit, Save, SaveAs, ToggleSidebar,
-    editor::{self, DeleteLines, DuplicateLines, Format, InsertLink, Kind, MoveLines, Redo, SelectAll, ToggleTask, TurnInto, Undo},
+    editor::{self, DeleteLines, DuplicateLines, Format, InsertImage, InsertLink, Kind, MoveLines, Redo, SelectAll, ToggleTask, TurnInto, Undo},
     palette,
 };
 use gpui::{Action, App, KeyBinding};
@@ -46,6 +46,7 @@ pub fn all() -> Vec<Command> {
         note("Strikethrough", "secondary-shift-x", Format("~~")),
         note("Inline code", "secondary-e", Format("`")),
         note("Insert link", "secondary-l", InsertLink),
+        note("Insert image", "secondary-shift-i", InsertImage),
         note("Paragraph", "secondary-0", TurnInto(Kind::Paragraph)),
         note("Heading 1", "secondary-1", TurnInto(Kind::Heading(1))),
         note("Heading 2", "secondary-2", TurnInto(Kind::Heading(2))),

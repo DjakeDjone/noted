@@ -5,9 +5,11 @@ use crate::{
 };
 use gpui::{prelude::*, *};
 use std::{
+    fs,
+    io::Write,
     ops::Range,
     path::PathBuf,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -29,7 +31,7 @@ pub const TEXT: &str = "Note || Field";
 
 actions!(
     editor,
-    [Backspace, Delete, DeleteWord, Newline, Indent, Outdent, SelectAll, Cut, Copy, Paste, Undo, Redo, InsertLink, ToggleTask, DuplicateLines, DeleteLines]
+    [Backspace, Delete, DeleteWord, Newline, Indent, Outdent, SelectAll, Cut, Copy, Paste, Undo, Redo, InsertLink, InsertImage, ToggleTask, DuplicateLines, DeleteLines]
 );
 
 #[derive(Clone, Copy, PartialEq)]
@@ -123,6 +125,7 @@ pub fn bind_keys(cx: &mut App) {
 pub enum EditorEvent {
     Changed,
     OpenLink { target: String, wiki: bool },
+    Failed(String),
 }
 
 struct Edit {
@@ -950,8 +953,65 @@ impl Editor {
         self.remove(self.selection(), cx);
     }
 
+    /// Saves an image next to the note and links it at the caret. An identical file of that name is reused.
+    fn add_image(&mut self, name: &str, bytes: &[u8], cx: &mut Context<Self>) {
+        let path = self.directory.join(name);
+        let saved = if fs::read(&path).is_ok_and(|existing| existing == bytes) {
+            Ok(())
+        } else {
+            // `create_new`: never overwrite a different file that has the same name.
+            fs::File::create_new(&path).and_then(|mut file| file.write_all(bytes))
+        };
+        match saved {
+            Ok(()) => {
+                self.merge = false;
+                self.insert(&format!("![]({})", name.replace(' ', "%20")), cx);
+                self.merge = false;
+            }
+            Err(error) => cx.emit(EditorEvent::Failed(format!("Can't save the image “{name}”: {error}"))),
+        }
+    }
+
+    fn insert_image(&mut self, _: &InsertImage, window: &mut Window, cx: &mut Context<Self>) {
+        let answer = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Insert image".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(answer) = answer.await else { return };
+            this.update(cx, |this, cx| {
+                let path = match answer {
+                    Ok(paths) => paths.into_iter().flatten().next(),
+                    Err(error) => {
+                        cx.emit(EditorEvent::Failed(format!("Can't show the file dialog: {error}")));
+                        None
+                    }
+                };
+                let Some(path) = path else { return };
+                let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                match fs::read(&path) {
+                    Ok(bytes) => this.add_image(&name, &bytes, cx),
+                    Err(error) => cx.emit(EditorEvent::Failed(format!("Can't read “{name}”: {error}"))),
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     fn paste(&mut self, _: &Paste, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+        let Some(item) = cx.read_from_clipboard() else { return };
+        let image = item.entries().iter().find_map(|entry| match entry {
+            ClipboardEntry::Image(image) => Some(image),
+            _ => None,
+        });
+        if let Some(image) = image.filter(|_| self.field.is_none()) {
+            let millis = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis();
+            let extension = image.format.mime_type().trim_start_matches("image/").trim_end_matches("+xml");
+            self.add_image(&format!("pasted-{millis}.{extension}"), &image.bytes, cx);
+        } else if let Some(text) = item.text() {
             self.merge = false;
             let line_break = if self.field.is_some() { " " } else { "\n" };
             self.insert(&text.replace("\r\n", "\n").replace('\n', line_break), cx);
@@ -1588,6 +1648,7 @@ impl Render for Editor {
             .on_action(cx.listener(Self::redo))
             .on_action(cx.listener(Self::format))
             .on_action(cx.listener(Self::insert_link))
+            .on_action(cx.listener(Self::insert_image))
             .on_action(cx.listener(Self::turn_into))
             .on_action(cx.listener(Self::toggle_tasks))
             .on_action(cx.listener(Self::move_lines))
@@ -1672,6 +1733,29 @@ mod tests {
         assert_eq!(press(cx, "- a\n    - |b", &["backspace"]), "- a\n- |b");
         assert_eq!(press(cx, "- a\n- |b", &["backspace"]), "- a\n|b");
         assert_eq!(press(cx, "- a|\n- b", &["delete"]), "- a|b");
+    }
+
+    #[gpui::test]
+    fn pasting_an_image_saves_it_beside_the_note(cx: &mut TestAppContext) {
+        let folder = std::env::temp_dir().join(format!("noted-test-{}-paste", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let (editor, cx) = open(cx, "");
+        editor.update(cx, |editor, _| editor.set_directory(folder.clone()));
+        let image = gpui::Image::from_bytes(gpui::ImageFormat::Png, b"png".to_vec());
+        cx.write_to_clipboard(image.into());
+        cx.simulate_keystrokes("secondary-v");
+        let text = editor.read_with(cx, |editor, _| editor.text.clone());
+        let name = text.strip_prefix("![](").and_then(|rest| rest.strip_suffix(".png)")).unwrap();
+        assert_eq!(std::fs::read(folder.join(name).with_extension("png")).unwrap(), b"png");
+        editor.update(cx, |editor, cx| {
+            editor.select(0, editor.text.len(), cx);
+            editor.add_image("a b.png", b"one", cx); // new
+            editor.add_image("a b.png", b"one", cx); // the same file again: reused
+            editor.add_image("a b.png", b"two", cx); // a different file: kept, not linked
+            assert_eq!(editor.text, "![](a%20b.png)![](a%20b.png)");
+        });
+        assert_eq!(std::fs::read(folder.join("a b.png")).unwrap(), b"one");
+        std::fs::remove_dir_all(folder).unwrap();
     }
 
     #[gpui::test]
