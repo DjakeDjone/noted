@@ -1,3 +1,4 @@
+mod caption;
 mod commands;
 mod editor;
 mod fonts;

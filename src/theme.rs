@@ -1,4 +1,4 @@
-//! Colors, and the appearance settings that pick them.
+//! Colors, and the settings file that picks them (and also says whether to caption images).
 
 use gpui::{Rgba, WindowBackgroundAppearance, rgba};
 use std::{
@@ -12,6 +12,7 @@ const GLASS: f32 = 0.8;
 
 static CURRENT: AtomicUsize = AtomicUsize::new(0);
 static TRANSLUCENT: AtomicBool = AtomicBool::new(false);
+static CAPTIONS: AtomicBool = AtomicBool::new(false);
 
 /// `glass` colors are the window's background, which the desktop can show through.
 macro_rules! colors {
@@ -154,9 +155,15 @@ pub fn translucent() -> bool {
     TRANSLUCENT.load(Relaxed)
 }
 
-pub fn set(theme: usize, translucent: bool) {
+/// Whether added images get alt text from `caption`.
+pub fn captions() -> bool {
+    CAPTIONS.load(Relaxed)
+}
+
+pub fn set(theme: usize, translucent: bool, captions: bool) {
     CURRENT.store(theme.min(THEMES.len() - 1), Relaxed);
     TRANSLUCENT.store(translucent, Relaxed);
+    CAPTIONS.store(captions, Relaxed);
 }
 
 /// The compositor blurs what shows through where it can (KDE asks for it, Hyprland does it anyway).
@@ -170,30 +177,31 @@ fn path() -> PathBuf {
 
 /// Missing or unreadable settings leave the defaults.
 pub fn load() {
-    let (theme, translucent) = parse(&fs::read_to_string(path()).unwrap_or_default());
-    set(theme, translucent);
+    let (theme, translucent, captions) = parse(&fs::read_to_string(path()).unwrap_or_default());
+    set(theme, translucent, captions);
 }
 
 pub fn save() -> io::Result<()> {
     let path = path();
     fs::create_dir_all(path.parent().unwrap_or(&path))?;
-    fs::write(path, format(current_index(), translucent()))
+    fs::write(path, format(current_index(), translucent(), captions()))
 }
 
-fn format(theme: usize, translucent: bool) -> String {
-    format!("theme = {}\ntranslucent = {translucent}\n", THEMES[theme].name)
+fn format(theme: usize, translucent: bool, captions: bool) -> String {
+    format!("theme = {}\ntranslucent = {translucent}\ncaptions = {captions}\n", THEMES[theme].name)
 }
 
-fn parse(text: &str) -> (usize, bool) {
-    let (mut theme, mut translucent) = (0, false);
+fn parse(text: &str) -> (usize, bool, bool) {
+    let (mut theme, mut translucent, mut captions) = (0, false, false);
     for (key, value) in text.lines().filter_map(|line| line.split_once('=')) {
         match (key.trim(), value.trim()) {
             ("theme", name) => theme = THEMES.iter().position(|theme| theme.name == name).unwrap_or(0),
             ("translucent", value) => translucent = value == "true",
+            ("captions", value) => captions = value == "true",
             _ => {}
         }
     }
-    (theme, translucent)
+    (theme, translucent, captions)
 }
 
 #[cfg(test)]
@@ -202,8 +210,8 @@ mod tests {
 
     #[test]
     fn settings_survive_a_round_trip() {
-        assert_eq!(parse(&format(2, true)), (2, true));
-        assert_eq!(parse(&format(3, false)), (3, false));
-        assert_eq!(parse("theme = Gone\nnonsense\n"), (0, false));
+        assert_eq!(parse(&format(2, true, false)), (2, true, false));
+        assert_eq!(parse(&format(3, false, true)), (3, false, true));
+        assert_eq!(parse("theme = Gone\nnonsense\n"), (0, false, false));
     }
 }

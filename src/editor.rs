@@ -1,4 +1,5 @@
 use crate::{
+    caption,
     fonts,
     markdown::{self, Block, Display, Doc, Line, Marker},
     theme,
@@ -964,12 +965,39 @@ impl Editor {
         };
         match saved {
             Ok(()) => {
+                let link = name.replace(' ', "%20");
                 self.merge = false;
-                self.insert(&format!("![]({})", name.replace(' ', "%20")), cx);
+                self.insert(&format!("![]({link})"), cx);
                 self.merge = false;
+                if theme::captions() && caption::downloaded() {
+                    self.describe(link, bytes.to_vec(), cx);
+                }
             }
             Err(error) => cx.emit(EditorEvent::Failed(format!("Can't save the image “{name}”: {error}"))),
         }
+    }
+
+    /// Fills in the alt text of `![](link)` once the image is described, unless that link is gone by then.
+    fn describe(&mut self, link: String, bytes: Vec<u8>, cx: &mut Context<Self>) {
+        let directory = self.directory.clone();
+        let caption = cx.background_spawn(async move { caption::Model::load()?.caption(&bytes) });
+        cx.spawn(async move |this, cx| {
+            let caption = caption.await;
+            this.update(cx, |this, cx| match caption {
+                Ok(caption) => {
+                    let link = format!("![]({link})");
+                    let Some(at) = this.text.find(&link).filter(|_| this.directory == directory) else { return };
+                    let at = at + 2;
+                    let alt: String = caption.trim_end_matches('.').chars().filter(|c| !"[]\\".contains(*c)).collect();
+                    let shift = |offset: usize| if offset >= at { offset + alt.len() } else { offset };
+                    this.step(at..at, &alt, (shift(this.anchor), shift(this.head)), cx);
+                    this.autoscroll = false;
+                }
+                Err(error) => cx.emit(EditorEvent::Failed(format!("Can't describe the image: {error}"))),
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn insert_image(&mut self, _: &InsertImage, window: &mut Window, cx: &mut Context<Self>) {

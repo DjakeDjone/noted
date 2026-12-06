@@ -3392,8 +3392,10 @@ name = "noted"
 version = "0.1.0"
 dependencies = [
  "gpui",
+ "image",
  "libc",
  "pulldown-cmark",
+ "serde_json",
  "unicode-segmentation",
 ]
 
