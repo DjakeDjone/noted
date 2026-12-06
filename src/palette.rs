@@ -1,0 +1,489 @@
+//! The Ctrl+K menu: finds notes and commands by name, commands by their keys, and with a
+//! leading `%` lines in any note.
+
+use crate::{
+    TogglePalette,
+    commands::{self, Command},
+    editor::{Editor, EditorEvent},
+    notes::{Entry, Note},
+    theme,
+};
+use gpui::{prelude::*, *};
+use std::{ops::Range, path::PathBuf, time::Duration};
+
+const WIDTH: Pixels = px(580.);
+const ROW: Pixels = px(38.);
+const VISIBLE_ROWS: usize = 10;
+/// Text search stops here, so that a common word stays as quick as a rare one.
+const MAX_LINES: usize = 200;
+
+actions!(palette, [Next, Previous, Confirm, Dismiss]);
+
+pub fn bind_keys(cx: &mut App) {
+    let context = Some("Palette");
+    cx.bind_keys([
+        KeyBinding::new("secondary-k", TogglePalette, None),
+        KeyBinding::new("secondary-p", TogglePalette, None),
+        KeyBinding::new("down", Next, context),
+        KeyBinding::new("up", Previous, context),
+        KeyBinding::new("enter", Confirm, context),
+        KeyBinding::new("escape", Dismiss, context),
+    ]);
+}
+
+pub enum PaletteEvent {
+    Dismiss,
+    Open(PathBuf),
+    /// Open a note with a range selected.
+    Show(PathBuf, Range<usize>),
+    Run(Box<dyn Action>),
+}
+
+enum Item {
+    Note(Entry),
+    Command(Command),
+}
+
+enum Target {
+    Item(usize),
+    /// A line of a note. `found` is the first match in the note's text, `line` what is shown.
+    Line { note: usize, found: Range<usize>, line: String },
+}
+
+struct Match {
+    target: Target,
+    score: i32,
+    /// Byte offsets of the matched characters in the name or line.
+    positions: Vec<usize>,
+}
+
+/// A note's text, and a lowercase copy with the same byte offsets for searching.
+struct Body {
+    note: usize,
+    text: String,
+    lower: String,
+}
+
+pub struct Palette {
+    input: Entity<Editor>,
+    items: Vec<Item>,
+    matches: Vec<Match>,
+    /// Note texts, read in the background when the menu opens.
+    bodies: Option<Vec<Body>>,
+    selected: usize,
+    scroll: UniformListScrollHandle,
+}
+
+impl Palette {
+    pub fn new(notes: &[Entry], window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let input = cx.new(|cx| {
+            Editor::field(WIDTH - px(40.), "Search notes and shortcuts, or % for text", cx)
+        });
+        cx.subscribe(&input, |this, _, _: &EditorEvent, cx| this.search(cx)).detach();
+        window.focus(&input.focus_handle(cx));
+        let paths: Vec<PathBuf> = notes.iter().map(|note| note.path.clone()).collect();
+        cx.spawn(async move |this, cx| {
+            let bodies = cx.background_spawn(async move { read(paths) }).await;
+            this.update(cx, |this, cx| {
+                this.bodies = Some(bodies);
+                this.search(cx);
+            })
+        })
+        .detach();
+        let notes = notes.iter().cloned().map(Item::Note);
+        let mut this = Self {
+            input,
+            items: notes.chain(commands::all().into_iter().map(Item::Command)).collect(),
+            matches: Vec::new(),
+            bodies: None,
+            selected: 0,
+            scroll: UniformListScrollHandle::new(),
+        };
+        this.search(cx);
+        this
+    }
+
+    fn search(&mut self, cx: &mut Context<Self>) {
+        let query = self.input.read(cx).text();
+        if let Some(words) = query.strip_prefix('%') {
+            self.matches = find_lines(self.bodies.as_deref().unwrap_or_default(), words);
+            return self.select(0, cx);
+        }
+        self.matches = self
+            .items
+            .iter()
+            .enumerate()
+            .filter_map(|(item, entry)| {
+                let found = match entry {
+                    Item::Note(note) => fuzzy(query, &note.name),
+                    Item::Command(command) => fuzzy(query, command.name).or_else(|| {
+                        matches_keys(query, command.keys).then_some((0, Vec::new()))
+                    }),
+                };
+                found.map(|(score, positions)| Match { target: Target::Item(item), score, positions })
+            })
+            .collect();
+        self.matches.sort_by_key(|found| -found.score);
+        self.select(0, cx);
+    }
+
+    fn select(&mut self, ix: usize, cx: &mut Context<Self>) {
+        self.selected = ix;
+        self.scroll.scroll_to_item(ix, ScrollStrategy::Top);
+        cx.notify();
+    }
+
+    fn next(&mut self, _: &Next, _: &mut Window, cx: &mut Context<Self>) {
+        self.select((self.selected + 1) % self.matches.len().max(1), cx);
+    }
+
+    fn previous(&mut self, _: &Previous, _: &mut Window, cx: &mut Context<Self>) {
+        let count = self.matches.len().max(1);
+        self.select((self.selected + count - 1) % count, cx);
+    }
+
+    fn confirm(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let Some(found) = self.matches.get(ix) else { return };
+        cx.emit(match &found.target {
+            Target::Line { note, found, .. } => PaletteEvent::Show(self.note(*note).path.clone(), found.clone()),
+            Target::Item(item) => match &self.items[*item] {
+                Item::Note(note) => PaletteEvent::Open(note.path.clone()),
+                Item::Command(command) => PaletteEvent::Run(command.binding.action().boxed_clone()),
+            },
+        });
+    }
+
+    fn note(&self, item: usize) -> &Entry {
+        match &self.items[item] {
+            Item::Note(note) => note,
+            Item::Command(_) => unreachable!("bodies only come from notes"),
+        }
+    }
+
+    fn render_row(&self, ix: usize, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let found = &self.matches[ix];
+        // The name of the line, note or command, and what goes on the right of its row.
+        let (name, hint) = match &found.target {
+            Target::Line { note, line, .. } => {
+                let name = div().max_w(px(180.)).truncate().text_size(px(12.)).text_color(theme::muted());
+                (line.clone(), name.child(self.note(*note).name.clone()))
+            }
+            Target::Item(item) => match &self.items[*item] {
+                Item::Note(note) => {
+                    let kind = if note.draft { "Draft" } else { "Note" };
+                    (note.name.clone(), div().text_size(px(12.)).text_color(theme::muted()).child(kind))
+                }
+                Item::Command(command) => (
+                    command.name.to_string(),
+                    div().flex().gap(px(4.)).children(commands::labels(command.keys).into_iter().map(|key| {
+                        div()
+                            .h(px(20.))
+                            .min_w(px(20.))
+                            .px(px(6.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(5.))
+                            .bg(theme::key())
+                            .text_size(px(11.5))
+                            .text_color(theme::soft())
+                            .child(key)
+                    })),
+                ),
+            },
+        };
+        let matched = HighlightStyle {
+            color: Some(theme::accent().into()),
+            font_weight: Some(FontWeight::SEMIBOLD),
+            ..Default::default()
+        };
+        let highlights: Vec<(Range<usize>, HighlightStyle)> = found
+            .positions
+            .iter()
+            .map(|start| {
+                let width = name[*start..].chars().next().map_or(0, char::len_utf8);
+                (*start..start + width, matched)
+            })
+            .collect();
+        let selected = ix == self.selected;
+        div().h(ROW).w_full().child(
+            div()
+                .id(ix)
+                .h(ROW - px(2.))
+                .px(px(12.))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(16.))
+                .rounded(px(7.))
+                .cursor_pointer()
+                .text_color(if selected { theme::heading() } else { theme::text() })
+                .when(selected, |this| this.bg(theme::selected()))
+                .when(!selected, |this| this.hover(|style| style.bg(theme::raised())))
+                .child(div().truncate().child(StyledText::new(name).with_highlights(highlights)))
+                .child(hint.flex_none())
+                .on_click(cx.listener(move |this, _, _, cx| this.confirm(ix, cx))),
+        )
+    }
+}
+
+impl EventEmitter<PaletteEvent> for Palette {}
+
+/// Opening fades and settles quickly; closing is instant so Escape feels immediate.
+fn opening() -> Animation {
+    Animation::new(Duration::from_millis(140)).with_easing(ease_out_quint())
+}
+
+impl Render for Palette {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let rows = cx.processor(|this, range: Range<usize>, _, cx| {
+            range.map(|ix| this.render_row(ix, cx)).collect::<Vec<_>>()
+        });
+        let height = ROW * self.matches.len().min(VISIBLE_ROWS) as f32;
+        div()
+            .absolute()
+            .size_full()
+            .occlude()
+            .bg(theme::shade())
+            .flex()
+            .flex_col()
+            .items_center()
+            .pt(px(72.))
+            .px(px(16.))
+            .key_context("Palette")
+            .on_action(cx.listener(Self::next))
+            .on_action(cx.listener(Self::previous))
+            .on_action(cx.listener(|this, _: &Confirm, _, cx| this.confirm(this.selected, cx)))
+            .on_action(cx.listener(|_, _: &Dismiss, _, cx| cx.emit(PaletteEvent::Dismiss)))
+            .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| cx.emit(PaletteEvent::Dismiss)))
+            .child(
+                div()
+                    .w(WIDTH)
+                    .max_w_full()
+                    .flex()
+                    .flex_col()
+                    .rounded(px(12.))
+                    .border_1()
+                    .border_color(theme::outline())
+                    .bg(theme::surface())
+                    .shadow_xl()
+                    .relative()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .px(px(20.))
+                            .py(px(13.))
+                            .border_b_1()
+                            .border_color(theme::outline())
+                            .child(div().h(px(27.)).child(self.input.clone())),
+                    )
+                    .child(
+                        div().p(px(8.)).text_size(px(14.)).child(if self.matches.is_empty() {
+                            let query = self.input.read(cx).text();
+                            div()
+                                .px(px(12.))
+                                .py(px(8.))
+                                .text_color(theme::muted())
+                                .child(match query.strip_prefix('%') {
+                                    Some(_) if self.bodies.is_none() => "Reading notes…",
+                                    Some(words) if words.trim().is_empty() => "Type words to find in your notes",
+                                    _ => "Nothing found",
+                                })
+                                .into_any_element()
+                        } else {
+                            uniform_list("matches", self.matches.len(), rows)
+                                .track_scroll(self.scroll.clone())
+                                .h(height)
+                                .into_any_element()
+                        }),
+                    )
+                    .with_animation("panel", opening(), |panel, t| panel.top(px(-6. * (1. - t)))),
+            )
+            .with_animation("palette", opening(), |palette, t| palette.opacity(t))
+    }
+}
+
+fn read(paths: Vec<PathBuf>) -> Vec<Body> {
+    paths
+        .into_iter()
+        .enumerate()
+        .filter_map(|(note, path)| {
+            // Same text as the editor gets, so offsets line up.
+            let text = Note::new(path).read().ok()??;
+            Some(Body { note, lower: lowercase(&text), text })
+        })
+        .collect()
+}
+
+/// Lowercases only characters whose lowercase has the same length, so offsets stay valid.
+fn lowercase(text: &str) -> String {
+    text.chars()
+        .map(|c| {
+            let mut lower = c.to_lowercase();
+            match (lower.next(), lower.next()) {
+                (Some(l), None) if l.len_utf8() == c.len_utf8() => l,
+                _ => c,
+            }
+        })
+        .collect()
+}
+
+/// Lines that contain every word of the query, ignoring case, in note order.
+fn find_lines(bodies: &[Body], query: &str) -> Vec<Match> {
+    let lower = lowercase(query);
+    let words: Vec<&str> = lower.split_whitespace().collect();
+    let Some(first) = words.first() else { return Vec::new() };
+    let mut matches = Vec::new();
+    for body in bodies {
+        let mut next_line = 0;
+        // The first word finds candidate lines quickly; the others are checked on that line.
+        for (ix, _) in body.lower.match_indices(first) {
+            if ix < next_line {
+                continue;
+            }
+            let start = body.lower[..ix].rfind('\n').map_or(0, |n| n + 1);
+            let end = body.lower[ix..].find('\n').map_or(body.lower.len(), |n| ix + n);
+            next_line = end + 1;
+            let line = &body.lower[start..end];
+            if !words.iter().all(|word| line.contains(word)) {
+                continue;
+            }
+            matches.push(show_line(body, start..end, &words));
+            if matches.len() == MAX_LINES {
+                return matches;
+            }
+        }
+    }
+    matches
+}
+
+/// The line from shortly before its first match, with every match highlighted.
+fn show_line(body: &Body, line: Range<usize>, words: &[&str]) -> Match {
+    let lower = &body.lower[line.clone()];
+    // The caller checked that every word is on the line.
+    let (first, len) = words.iter().filter_map(|word| Some((lower.find(word)?, word.len()))).min().unwrap();
+    let found = line.start + first..line.start + first + len;
+    let indent = lower.len() - lower.trim_start().len();
+    let from = lower.floor_char_boundary(first.saturating_sub(40).max(indent));
+    let prefix = if from > indent { "…" } else { "" };
+    let shown = &lower[from..];
+    let mut positions: Vec<usize> = words
+        .iter()
+        .flat_map(|word| shown.match_indices(word))
+        .flat_map(|(ix, word)| word.char_indices().map(move |(c, _)| prefix.len() + ix + c))
+        .collect();
+    positions.sort_unstable();
+    positions.dedup();
+    let line = format!("{prefix}{}", &body.text[line.start + from..line.end]);
+    Match { target: Target::Line { note: body.note, found, line }, score: 0, positions }
+}
+
+/// Finds the query's characters in order, ignoring case and spaces. Runs of characters and
+/// starts of words score highest, so "rl" prefers "Reading list" to "World".
+fn fuzzy(query: &str, text: &str) -> Option<(i32, Vec<usize>)> {
+    let lower = |c: char| c.to_lowercase().next().unwrap_or(c);
+    let query: Vec<char> = query.chars().filter(|c| !c.is_whitespace()).map(lower).collect();
+    let text: Vec<(usize, char)> = text.char_indices().map(|(ix, c)| (ix, lower(c))).collect();
+    let Some(first) = query.first() else { return Some((0, Vec::new())) };
+    let word_start = |ix: usize| ix == 0 || !text[ix - 1].1.is_alphanumeric();
+    let attempt = |start: usize| {
+        let mut score = -(start.min(10) as i32 / 4);
+        let mut positions = Vec::new();
+        let mut next = start;
+        for wanted in &query {
+            let ix = (next..text.len()).find(|ix| text[*ix].1 == *wanted)?;
+            score += 1;
+            if word_start(ix) {
+                score += 8;
+            }
+            if ix == next && !positions.is_empty() {
+                score += 10;
+            }
+            positions.push(text[ix].0);
+            next = ix + 1;
+        }
+        Some((score, positions))
+    };
+    (0..text.len())
+        .filter(|ix| text[*ix].1 == *first)
+        .filter_map(attempt)
+        .max_by_key(|(score, _)| *score)
+}
+
+/// Whether the query names keys of a shortcut, as in "ctrl b", "Ctrl+B" or "strg+b".
+fn matches_keys(query: &str, keys: &str) -> bool {
+    let labels: Vec<String> = commands::labels(keys).iter().map(|key| key.to_lowercase()).collect();
+    let query = query.to_lowercase().replace("strg", "ctrl");
+    let mut wanted = query.split([' ', '+', '-']).filter(|key| !key.is_empty()).peekable();
+    wanted.peek().is_some() && wanted.all(|key| labels.iter().any(|label| label == key))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Body, Target, find_lines, fuzzy, lowercase, matches_keys};
+    use std::time::Instant;
+
+    fn body(note: usize, text: &str) -> Body {
+        Body { note, text: text.into(), lower: lowercase(text) }
+    }
+
+    fn lines(bodies: &[Body], query: &str) -> Vec<(usize, String, String)> {
+        find_lines(bodies, query)
+            .into_iter()
+            .map(|found| {
+                let Target::Line { note, found: range, line } = found.target else { panic!() };
+                (note, bodies.iter().find(|b| b.note == note).unwrap().text[range].to_string(), line)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn finds_lines_with_every_word() {
+        let bodies = [body(0, "# Groceries\n  - Äpfel and pears\npears only"), body(3, "Pears, then ÄPFEL")];
+        assert_eq!(
+            lines(&bodies, " äpfel  PEARS "),
+            [(0, "Äpfel".into(), "- Äpfel and pears".into()), (3, "Pears".into(), "Pears, then ÄPFEL".into())]
+        );
+        assert_eq!(lines(&bodies, "pears pears").len(), 3);
+        assert!(lines(&bodies, "  ").is_empty());
+        assert!(lines(&bodies, "plums").is_empty());
+        let long = format!("{}needle", "x".repeat(100));
+        assert_eq!(lines(&[body(0, &long)], "NEEDLE")[0].2, format!("…{}needle", "x".repeat(40)));
+        assert_eq!(lowercase("İSTANBUL Ärger").len(), "İSTANBUL Ärger".len());
+    }
+
+    #[test]
+    fn text_search_is_fast() {
+        // About 25 MB: far more notes than anyone types into.
+        let line = "Some ordinary sentence about meetings, plans and other things to remember later.\n";
+        let bodies: Vec<Body> = (0..3000)
+            .map(|note| body(note, &format!("{}unique{note} word\n", line.repeat(100))))
+            .collect();
+        for query in ["unique2999", "unique2999 word", "zzz", "meetings plans"] {
+            let start = Instant::now();
+            let found = find_lines(&bodies, query).len();
+            let took = start.elapsed();
+            eprintln!("{query:?}: {found} lines in {took:?}");
+            // Generous so a slow debug build passes; release is far quicker.
+            assert!(took.as_millis() < 500, "{query:?} took {took:?}");
+        }
+    }
+
+    #[test]
+    fn ranks_word_starts_and_runs() {
+        let score = |query, text| fuzzy(query, text).map(|found| found.0);
+        assert!(score("rl", "Reading list") > score("rl", "World"));
+        assert!(score("list", "Reading list") > score("list", "Last invoice sent today"));
+        assert_eq!(score("xyz", "Reading list"), None);
+        assert_eq!(fuzzy("ÜB l", "Über Linz"), Some((1 + 8 + 1 + 10 + 1 + 8, vec![0, 2, 6])));
+        assert_eq!(fuzzy(" ", "a"), Some((0, vec![])));
+    }
+
+    #[test]
+    fn finds_shortcuts_by_keys() {
+        assert!(matches_keys("Strg+B", "ctrl-b"));
+        assert!(matches_keys("shift ctrl k", "ctrl-shift-k"));
+        assert!(!matches_keys("ctrl+b", "ctrl-k"));
+        assert!(!matches_keys("+", "ctrl-k"));
+    }
+}

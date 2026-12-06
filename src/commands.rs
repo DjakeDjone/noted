@@ -1,0 +1,104 @@
+//! Every command with a shortcut. The same table binds the keys and fills the Ctrl+K menu.
+
+use crate::{
+    NewNote, NextNote, OpenPath, PreviousNote, Quit, Save, SaveAs, ToggleSidebar,
+    editor::{self, DeleteLines, DuplicateLines, Format, InsertLink, Kind, MoveLines, Redo, SelectAll, ToggleTask, TurnInto, Undo},
+    palette,
+};
+use gpui::{Action, App, KeyBinding};
+
+pub struct Command {
+    pub name: &'static str,
+    pub keys: &'static str,
+    pub binding: KeyBinding,
+}
+
+fn command(name: &'static str, keys: &'static str, action: impl Action, context: Option<&str>) -> Command {
+    Command { name, keys, binding: KeyBinding::new(keys, action, context) }
+}
+
+fn global(name: &'static str, keys: &'static str, action: impl Action) -> Command {
+    command(name, keys, action, None)
+}
+
+/// Works in any text field.
+fn text(name: &'static str, keys: &'static str, action: impl Action) -> Command {
+    command(name, keys, action, Some(editor::TEXT))
+}
+
+fn note(name: &'static str, keys: &'static str, action: impl Action) -> Command {
+    command(name, keys, action, Some(editor::NOTE))
+}
+
+/// Keys are letters, plain digits or named keys. Symbols and shifted digits sit in different
+/// places on other keyboard layouts.
+pub fn all() -> Vec<Command> {
+    vec![
+        global("New note", "secondary-n", NewNote),
+        global("Open file", "secondary-o", OpenPath),
+        global("Save", "secondary-s", Save),
+        global("Save as", "secondary-shift-s", SaveAs),
+        global("Next note", "ctrl-tab", NextNote),
+        global("Previous note", "ctrl-shift-tab", PreviousNote),
+        global("Toggle sidebar", "secondary-b", ToggleSidebar),
+        note("Bold", "secondary-shift-b", Format("**")),
+        note("Italic", "secondary-i", Format("*")),
+        note("Strikethrough", "secondary-shift-x", Format("~~")),
+        note("Inline code", "secondary-e", Format("`")),
+        note("Insert link", "secondary-l", InsertLink),
+        note("Paragraph", "secondary-0", TurnInto(Kind::Paragraph)),
+        note("Heading 1", "secondary-1", TurnInto(Kind::Heading(1))),
+        note("Heading 2", "secondary-2", TurnInto(Kind::Heading(2))),
+        note("Heading 3", "secondary-3", TurnInto(Kind::Heading(3))),
+        note("Heading 4", "secondary-4", TurnInto(Kind::Heading(4))),
+        note("Heading 5", "secondary-5", TurnInto(Kind::Heading(5))),
+        note("Heading 6", "secondary-6", TurnInto(Kind::Heading(6))),
+        note("Bulleted list", "secondary-shift-l", TurnInto(Kind::Bullets)),
+        note("Numbered list", "secondary-shift-o", TurnInto(Kind::Numbers)),
+        note("Task list", "secondary-shift-t", TurnInto(Kind::Tasks)),
+        note("Quote", "secondary-shift-u", TurnInto(Kind::Quote)),
+        note("Check or uncheck task", "secondary-enter", ToggleTask),
+        note("Move line up", "alt-up", MoveLines { down: false }),
+        note("Move line down", "alt-down", MoveLines { down: true }),
+        note("Duplicate line", "secondary-shift-d", DuplicateLines),
+        note("Delete line", "secondary-shift-k", DeleteLines),
+        text("Select all", "secondary-a", SelectAll),
+        text("Undo", "secondary-z", Undo),
+        text("Redo", "secondary-shift-z", Redo),
+        global("Quit", "secondary-q", Quit),
+    ]
+}
+
+pub fn bind_keys(cx: &mut App) {
+    editor::bind_keys(cx);
+    palette::bind_keys(cx);
+    cx.bind_keys(all().into_iter().map(|command| command.binding));
+}
+
+/// The keys of a shortcut as people write them: `secondary-shift-k` is Ctrl, Shift, K.
+pub fn labels(keys: &str) -> Vec<String> {
+    keys.split('-')
+        .map(|key| match key {
+            "secondary" if cfg!(target_os = "macos") => "Cmd".into(),
+            "secondary" => "Ctrl".into(),
+            key => key[..1].to_uppercase() + &key[1..],
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shortcuts_are_unique() {
+        let mut keys: Vec<_> = all().iter().map(|command| command.keys).collect();
+        let count = keys.len();
+        keys.sort_unstable();
+        keys.dedup();
+        assert_eq!(keys.len(), count);
+        if !cfg!(target_os = "macos") {
+            assert_eq!(labels("secondary-shift-k"), ["Ctrl", "Shift", "K"]);
+        }
+    }
+}
