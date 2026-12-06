@@ -1,28 +1,209 @@
-use gpui::{Rgba, rgb, rgba};
+//! Colors, and the appearance settings that pick them.
 
+use gpui::{Rgba, WindowBackgroundAppearance, rgba};
+use std::{
+    fs, io,
+    path::PathBuf,
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
+};
+
+/// How opaque the window's own background is when the desktop shows through.
+const GLASS: f32 = 0.8;
+
+static CURRENT: AtomicUsize = AtomicUsize::new(0);
+static TRANSLUCENT: AtomicBool = AtomicBool::new(false);
+
+/// `glass` colors are the window's background, which the desktop can show through.
 macro_rules! colors {
-    ($($name:ident = $value:expr;)*) => { $(pub fn $name() -> Rgba { $value })* };
+    (glass: $($glass:ident)*; solid: $($solid:ident)*;) => {
+        pub struct Colors { $(pub $glass: u32,)* $(pub $solid: u32,)* }
+        $(pub fn $glass() -> Rgba {
+            let mut color = rgba(current().colors.$glass);
+            if translucent() {
+                color.a *= GLASS;
+            }
+            color
+        })*
+        $(pub fn $solid() -> Rgba { rgba(current().colors.$solid) })*
+    };
 }
 
 colors! {
-    background = rgb(0x1b1b1f);
-    sidebar = rgb(0x151518);
-    border = rgb(0x2a2a31);
-    hover = rgb(0x1f1f24);
-    active = rgb(0x2a2832);
-    surface = rgb(0x232329);
-    raised = rgb(0x2a2a31);
-    selected = rgb(0x37324a);
-    key = rgba(0xffffff14);
-    outline = rgb(0x36363f);
-    shade = rgba(0x0c0c0e80);
-    text = rgb(0xd9d8df);
-    heading = rgb(0xf3f1f8);
-    soft = rgb(0xa9a7b4);
-    muted = rgb(0x777583);
-    accent = rgb(0xb3a1ff);
-    accent_line = rgba(0xb3a1ff55);
-    selection = rgba(0x8f78ff48);
-    code = rgb(0xf0b99a);
-    error = rgb(0xff8d8d);
+    glass: background sidebar hover active;
+    solid: border surface raised selected key outline shade text heading soft muted accent accent_line
+        selection code error;
+}
+
+pub struct Theme {
+    pub name: &'static str,
+    pub colors: Colors,
+}
+
+pub const THEMES: [Theme; 4] = [
+    Theme {
+        name: "Dusk",
+        colors: Colors {
+            background: 0x1b1b1fff,
+            sidebar: 0x151518ff,
+            hover: 0x1f1f24ff,
+            active: 0x2a2832ff,
+            border: 0x2a2a31ff,
+            surface: 0x232329ff,
+            raised: 0x2a2a31ff,
+            selected: 0x37324aff,
+            key: 0xffffff14,
+            outline: 0x36363fff,
+            shade: 0x0c0c0e80,
+            text: 0xd9d8dfff,
+            heading: 0xf3f1f8ff,
+            soft: 0xa9a7b4ff,
+            muted: 0x777583ff,
+            accent: 0xb3a1ffff,
+            accent_line: 0xb3a1ff55,
+            selection: 0x8f78ff48,
+            code: 0xf0b99aff,
+            error: 0xff8d8dff,
+        },
+    },
+    Theme {
+        name: "Midnight",
+        colors: Colors {
+            background: 0x0f1420ff,
+            sidebar: 0x0b0f19ff,
+            hover: 0x141b2aff,
+            active: 0x1c2540ff,
+            border: 0x1e2638ff,
+            surface: 0x151c2bff,
+            raised: 0x1e2638ff,
+            selected: 0x243257ff,
+            key: 0xffffff14,
+            outline: 0x263049ff,
+            shade: 0x05070c99,
+            text: 0xd3dae8ff,
+            heading: 0xeef2faff,
+            soft: 0xa0abc2ff,
+            muted: 0x6c7891ff,
+            accent: 0x7fb4ffff,
+            accent_line: 0x7fb4ff55,
+            selection: 0x4f8fff40,
+            code: 0x9ad7c0ff,
+            error: 0xff8d8dff,
+        },
+    },
+    Theme {
+        name: "Paper",
+        colors: Colors {
+            background: 0xf7f6f3ff,
+            sidebar: 0xefeee9ff,
+            hover: 0xe7e5dfff,
+            active: 0xe4e1ecff,
+            border: 0xe0ded7ff,
+            surface: 0xffffffff,
+            raised: 0xf0eef5ff,
+            selected: 0xe2dcffff,
+            key: 0x0000000f,
+            outline: 0xdcd9d2ff,
+            shade: 0x2a282633,
+            text: 0x2e2c33ff,
+            heading: 0x141218ff,
+            soft: 0x55525cff,
+            muted: 0x8b8893ff,
+            accent: 0x6b4fd8ff,
+            accent_line: 0x6b4fd855,
+            selection: 0x7c62ff33,
+            code: 0xb4552aff,
+            error: 0xc8323aff,
+        },
+    },
+    Theme {
+        name: "Sepia",
+        colors: Colors {
+            background: 0xf4ecd8ff,
+            sidebar: 0xebe1c9ff,
+            hover: 0xe6dbc0ff,
+            active: 0xe0d2b0ff,
+            border: 0xdccfb0ff,
+            surface: 0xfbf6e9ff,
+            raised: 0xefe6d0ff,
+            selected: 0xe3d3a8ff,
+            key: 0x0000000f,
+            outline: 0xd6c8a6ff,
+            shade: 0x3a2f1a33,
+            text: 0x433a2cff,
+            heading: 0x2a2318ff,
+            soft: 0x6b5f4bff,
+            muted: 0x958a73ff,
+            accent: 0xa2582aff,
+            accent_line: 0xa2582a55,
+            selection: 0xc0803a38,
+            code: 0x8a4f9eff,
+            error: 0xb83a2eff,
+        },
+    },
+];
+
+pub fn current() -> &'static Theme {
+    &THEMES[CURRENT.load(Relaxed)]
+}
+
+pub fn current_index() -> usize {
+    CURRENT.load(Relaxed)
+}
+
+pub fn translucent() -> bool {
+    TRANSLUCENT.load(Relaxed)
+}
+
+pub fn set(theme: usize, translucent: bool) {
+    CURRENT.store(theme.min(THEMES.len() - 1), Relaxed);
+    TRANSLUCENT.store(translucent, Relaxed);
+}
+
+/// The compositor blurs what shows through where it can (KDE asks for it, Hyprland does it anyway).
+pub fn appearance() -> WindowBackgroundAppearance {
+    if translucent() { WindowBackgroundAppearance::Blurred } else { WindowBackgroundAppearance::Opaque }
+}
+
+fn path() -> PathBuf {
+    crate::notes::drafts_folder().with_file_name("settings")
+}
+
+/// Missing or unreadable settings leave the defaults.
+pub fn load() {
+    let (theme, translucent) = parse(&fs::read_to_string(path()).unwrap_or_default());
+    set(theme, translucent);
+}
+
+pub fn save() -> io::Result<()> {
+    let path = path();
+    fs::create_dir_all(path.parent().unwrap_or(&path))?;
+    fs::write(path, format(current_index(), translucent()))
+}
+
+fn format(theme: usize, translucent: bool) -> String {
+    format!("theme = {}\ntranslucent = {translucent}\n", THEMES[theme].name)
+}
+
+fn parse(text: &str) -> (usize, bool) {
+    let (mut theme, mut translucent) = (0, false);
+    for (key, value) in text.lines().filter_map(|line| line.split_once('=')) {
+        match (key.trim(), value.trim()) {
+            ("theme", name) => theme = THEMES.iter().position(|theme| theme.name == name).unwrap_or(0),
+            ("translucent", value) => translucent = value == "true",
+            _ => {}
+        }
+    }
+    (theme, translucent)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_survive_a_round_trip() {
+        assert_eq!(parse(&format(2, true)), (2, true));
+        assert_eq!(parse(&format(3, false)), (3, false));
+        assert_eq!(parse("theme = Gone\nnonsense\n"), (0, false));
+    }
 }

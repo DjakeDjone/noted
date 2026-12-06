@@ -4,12 +4,14 @@ mod fonts;
 mod markdown;
 mod notes;
 mod palette;
+mod settings;
 mod theme;
 
 use editor::{Editor, EditorEvent};
 use gpui::{prelude::*, *};
 use notes::{Entry, Note};
 use palette::{Palette, PaletteEvent};
+use settings::{Settings, SettingsEvent};
 use std::{env, path::PathBuf, time::Duration};
 
 const SIDEBAR: Pixels = px(232.);
@@ -17,7 +19,7 @@ const SAVE_DELAY: Duration = Duration::from_millis(500);
 
 actions!(
     noted,
-    [Quit, Save, SaveAs, NewNote, OpenPath, NextNote, PreviousNote, ToggleSidebar, TogglePalette]
+    [Quit, Save, SaveAs, NewNote, OpenPath, NextNote, PreviousNote, ToggleSidebar, TogglePalette, ToggleSettings]
 );
 
 struct Workspace {
@@ -31,6 +33,7 @@ struct Workspace {
     entries: Vec<Entry>,
     sidebar: bool,
     palette: Option<Entity<Palette>>,
+    settings: Option<Entity<Settings>>,
     error: Option<SharedString>,
     save: Option<Task<()>>,
     /// Set once closing was refused because saving failed; the next attempt goes through.
@@ -72,6 +75,7 @@ impl Workspace {
             entries: Vec::new(),
             sidebar: true,
             palette: None,
+            settings: None,
             error: None,
             save: None,
             close_anyway: false,
@@ -354,8 +358,27 @@ impl Workspace {
         cx.notify();
     }
 
+    fn toggle_settings(&mut self, _: &ToggleSettings, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_palette(window, cx);
+        if self.settings.take().is_some() {
+            return;
+        }
+        let settings = cx.new(|cx| Settings::new(window, cx));
+        cx.subscribe_in(&settings, window, |this, _, event, window, cx| match event {
+            SettingsEvent::Close => this.close_palette(window, cx),
+            SettingsEvent::Failed(message) => {
+                this.fail(message.clone());
+                cx.notify();
+            }
+        })
+        .detach();
+        self.settings = Some(settings);
+    }
+
+    /// Closes the menu and the settings, and gives the note the focus.
     fn close_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.palette = None;
+        self.settings = None;
         window.focus(&self.editor.focus_handle(cx));
         cx.notify();
     }
@@ -472,7 +495,6 @@ impl Render for Workspace {
         div()
             .size_full()
             .flex()
-            .bg(theme::background())
             .text_color(theme::text())
             .font_family(fonts::TEXT)
             .text_size(px(13.5))
@@ -489,6 +511,7 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &PreviousNote, window, cx| this.step(-1, window, cx)))
             .on_action(cx.listener(Self::toggle_sidebar))
             .on_action(cx.listener(Self::toggle_palette))
+            .on_action(cx.listener(Self::toggle_settings))
             .relative()
             .when(self.sidebar, |this| this.child(self.render_sidebar(cx)))
             .child(
@@ -498,6 +521,7 @@ impl Render for Workspace {
                     .h_full()
                     .flex()
                     .flex_col()
+                    .bg(theme::background())
                     .child(
                         div()
                             .h(px(52.))
@@ -554,6 +578,7 @@ impl Render for Workspace {
                     ),
             )
             .children(self.palette.clone())
+            .children(self.settings.clone())
     }
 }
 
@@ -568,6 +593,7 @@ fn main() {
     };
     fonts::application().run(move |cx| {
         fonts::install(cx);
+        theme::load();
         commands::bind_keys(cx);
         cx.on_window_closed(|cx| {
             if cx.windows().is_empty() {
@@ -579,6 +605,7 @@ fn main() {
             window_bounds: Some(WindowBounds::centered(size(px(1160.), px(800.)), cx)),
             window_min_size: Some(size(px(520.), px(320.))),
             app_id: Some("noted".into()),
+            window_background: theme::appearance(),
             titlebar: Some(TitlebarOptions { title: Some("Noted".into()), ..Default::default() }),
             ..Default::default()
         };
@@ -641,6 +668,12 @@ mod tests {
         cx.simulate_keystrokes("ctrl-tab ctrl-shift-tab ctrl-shift-tab");
         assert_eq!(state(cx).0, "Reading list");
         assert_eq!(fs::read_to_string(folder.join("Reading list.md")).unwrap(), "## Reading list");
+
+        let settings = |cx: &mut gpui::VisualTestContext| workspace.read_with(cx, |this, _| this.settings.is_some());
+        cx.simulate_keystrokes("secondary-,");
+        assert!(settings(cx));
+        cx.simulate_keystrokes("escape");
+        assert!(!settings(cx));
         fs::remove_dir_all(folder).unwrap();
     }
 

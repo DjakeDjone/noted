@@ -1,9 +1,9 @@
 //! Every command with a shortcut. The same table binds the keys and fills the Ctrl+K menu.
 
 use crate::{
-    NewNote, NextNote, OpenPath, PreviousNote, Quit, Save, SaveAs, ToggleSidebar,
+    NewNote, NextNote, OpenPath, PreviousNote, Quit, Save, SaveAs, ToggleSettings, ToggleSidebar,
     editor::{self, DeleteLines, DuplicateLines, Format, InsertImage, InsertLink, Kind, MoveLines, Redo, SelectAll, ToggleTask, TurnInto, Undo},
-    palette,
+    palette, settings,
 };
 use gpui::{Action, App, KeyBinding};
 
@@ -41,6 +41,7 @@ pub fn all() -> Vec<Command> {
         global("Next note", "ctrl-tab", NextNote),
         global("Previous note", "ctrl-shift-tab", PreviousNote),
         global("Toggle sidebar", "secondary-b", ToggleSidebar),
+        global("Settings", "secondary-,", ToggleSettings),
         note("Bold", "secondary-shift-b", Format("**")),
         note("Italic", "secondary-i", Format("*")),
         note("Strikethrough", "secondary-shift-x", Format("~~")),
@@ -73,6 +74,7 @@ pub fn all() -> Vec<Command> {
 pub fn bind_keys(cx: &mut App) {
     editor::bind_keys(cx);
     palette::bind_keys(cx);
+    settings::bind_keys(cx);
     cx.bind_keys(all().into_iter().map(|command| command.binding));
 }
 
