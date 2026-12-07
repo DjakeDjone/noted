@@ -983,7 +983,7 @@ impl Editor {
                 self.merge = false;
                 self.insert(&format!("![]({link})"), cx);
                 self.merge = false;
-                if theme::captions() && caption::downloaded() {
+                if theme::captions() {
                     self.describe(link, bytes.to_vec(), cx);
                 }
             }
@@ -994,7 +994,12 @@ impl Editor {
     /// Fills in the alt text of `![](link)` once the image is described, unless that link is gone by then.
     fn describe(&mut self, link: String, bytes: Vec<u8>, cx: &mut Context<Self>) {
         let directory = self.directory.clone();
-        let caption = cx.background_spawn(async move { caption::Model::load()?.caption(&bytes) });
+        // Waits for the model if it is still downloading.
+        let download = caption::download(cx);
+        let caption = cx.background_spawn(async move {
+            download.await.map_err(std::io::Error::other)?;
+            caption::describe(&bytes)
+        });
         cx.spawn(async move |this, cx| {
             let caption = caption.await;
             this.update(cx, |this, cx| match caption {

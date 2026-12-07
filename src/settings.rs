@@ -39,26 +39,27 @@ impl Settings {
         window.refresh();
     }
 
-    /// Turning captions on downloads the model first, if needed.
+    /// Turning captions on starts the model download, which goes on after the settings close.
     fn toggle_captions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (current, translucent) = (theme::current_index(), theme::translucent());
-        if theme::captions() || caption::downloaded() {
-            return self.apply(current, translucent, !theme::captions(), window, cx);
+        self.apply(theme::current_index(), theme::translucent(), !theme::captions(), window, cx);
+        if !theme::captions() || caption::downloaded() {
+            return;
         }
-        let Some(download) = caption::download(cx) else { return };
-        cx.spawn_in(window, async move |this, cx| {
-            let result = download.await;
-            this.update_in(cx, |this, window, cx| match result {
-                Ok(()) => this.apply(theme::current_index(), theme::translucent(), true, window, cx),
-                Err(error) => {
-                    cx.emit(SettingsEvent::Failed(format!("Can't download the captioning model: {error}")));
-                    cx.notify();
+        let download = caption::download(cx);
+        cx.spawn(async move |this, cx| {
+            // Redraws the progress until the download ends.
+            while download.peek().is_none() {
+                cx.background_executor().timer(std::time::Duration::from_millis(250)).await;
+                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                    return;
                 }
-            })
-            .ok();
+            }
+            if let Some(Err(error)) = download.peek() {
+                let message = format!("Can't download the captioning model: {error}");
+                this.update(cx, |_, cx| cx.emit(SettingsEvent::Failed(message))).ok();
+            }
         })
         .detach();
-        cx.notify();
     }
 }
 
@@ -80,7 +81,7 @@ fn switch(on: bool) -> Div {
 }
 
 /// A setting that is on or off.
-fn toggle(id: &'static str, name: &'static str, description: &'static str, on: bool) -> Stateful<Div> {
+fn toggle(id: &'static str, name: &'static str, description: impl Into<SharedString>, on: bool) -> Stateful<Div> {
     row(id, false)
         .py(px(8.))
         .child(
@@ -88,7 +89,7 @@ fn toggle(id: &'static str, name: &'static str, description: &'static str, on: b
                 .flex_1()
                 .min_w_0()
                 .child(name)
-                .child(div().text_size(px(12.)).text_color(theme::muted()).child(description)),
+                .child(div().text_size(px(12.)).text_color(theme::muted()).child(description.into())),
         )
         .child(switch(on))
 }
@@ -166,10 +167,9 @@ impl Render for Settings {
                         toggle(
                             "captions",
                             "Describe added images",
-                            if caption::downloading() {
-                                "Downloading the model (40 MB)…"
-                            } else {
-                                "Writes alt text with a 40 MB model that runs offline"
+                            match caption::progress(cx) {
+                                Some(done) => format!("Downloading the model… {:.0}%", done * 100.),
+                                None => format!("Writes alt text with a {} model that runs offline", caption::SIZE),
                             },
                             captions,
                         )
