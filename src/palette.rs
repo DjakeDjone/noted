@@ -316,7 +316,7 @@ fn read(paths: Vec<PathBuf>) -> Vec<Body> {
 }
 
 /// Lowercases only characters whose lowercase has the same length, so offsets stay valid.
-fn lowercase(text: &str) -> String {
+pub fn lowercase(text: &str) -> String {
     text.chars()
         .map(|c| {
             let mut lower = c.to_lowercase();

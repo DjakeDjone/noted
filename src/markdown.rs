@@ -44,6 +44,8 @@ pub struct Hide {
 #[derive(Clone, Debug)]
 pub struct Line {
     pub start: usize,
+    /// `start` in UTF-16 code units, as input methods count.
+    pub utf16: usize,
     /// Where editable text begins. `start..content` is list/quote syntax, drawn as decoration
     /// and never entered by the caret.
     pub content: usize,
@@ -125,20 +127,114 @@ pub fn parse(src: &str) -> Doc {
         markers: Vec::new(),
         code_columns: Vec::new(),
     };
-    builder.doc.words = src
-        .split_whitespace()
-        .filter(|word| word.contains(char::is_alphanumeric))
-        .count();
+    builder.doc.words = words(src);
     builder.run();
     builder.doc
 }
 
+fn words(src: &str) -> usize {
+    src.split_whitespace().filter(|word| word.contains(char::is_alphanumeric)).count()
+}
+
+/// Brings `doc`, parsed from the text before an edit, up to date with `src`, in which `edit` now
+/// holds what replaced `removed`. Only the blocks around the edit are parsed again: a line that
+/// follows a blank line and starts with a letter or `#` starts afresh, unless a code block is open.
+pub fn update(doc: &mut Doc, src: &str, edit: Range<usize>, removed: &str) {
+    // Reference definitions and some HTML blocks reach across blank lines.
+    let global = |text: &str| text.contains("]:") || raw_html(text);
+    if global(src) || global(removed) {
+        *doc = parse(src);
+        return;
+    }
+    let delta = edit.len() as isize - removed.len() as isize;
+    let (first, last) = (doc.line_at(edit.start), doc.line_at(edit.start + removed.len()));
+    let code = |line: &Line| matches!(line.block, Block::Code { .. });
+    // By the parse before the edit, with the line's text now `by` bytes further on.
+    let fresh = |ix: usize, by: isize| {
+        let (line, before) = (&doc.lines[ix], &doc.lines[ix - 1]);
+        src[before.start.wrapping_add_signed(by)..before.end.wrapping_add_signed(by)].trim().is_empty()
+            && !code(before)
+            && !code(line)
+            && line.quotes == 0
+            && line.indent == 0
+            && src[line.start.wrapping_add_signed(by)..].starts_with(|c: char| c.is_alphabetic() || c == '#')
+    };
+    // The first line of the region must keep its first character.
+    let mut a = if edit.start == doc.lines[first].start { first.saturating_sub(1) } else { first };
+    while a > 0 && !fresh(a, 0) {
+        a -= 1;
+    }
+    let mut b = last + 2;
+    while b < doc.lines.len() && !fresh(b, delta) {
+        b += 1;
+    }
+    let start = doc.lines[a].start;
+    // Where the region ends before and after the edit. Line `b` is parsed too, to see that nothing
+    // above carries on into it, and then dropped.
+    let (old_end, end, parsed_end) = match doc.lines.get(b) {
+        Some(line) => (line.start, line.start.wrapping_add_signed(delta), line.end.wrapping_add_signed(delta)),
+        None => (usize::MAX, src.len(), src.len()),
+    };
+    let mut region = parse(&src[start..parsed_end]);
+    if b < doc.lines.len() {
+        let Some(next) = region.lines.pop() else { unreachable!("a parse has at least one line") };
+        if code(&next) || next.quotes > 0 || next.indent > 0 {
+            *doc = parse(src);
+            return;
+        }
+        region.links.retain(|link| link.range.start < next.start);
+    }
+    let new = &src[start..end];
+    let old = [&src[start..edit.start], removed, &src[edit.end..end]].concat();
+    doc.words = doc.words - words(&old) + words(new);
+    let delta16 = new.encode_utf16().count() as isize - old.encode_utf16().count() as isize;
+    let start16 = doc.lines[a].utf16 as isize;
+    for line in &mut region.lines {
+        line.shift(start as isize, start16);
+    }
+    let mut tail = doc.lines.split_off(b.min(doc.lines.len()));
+    for line in &mut tail {
+        line.shift(delta, delta16);
+    }
+    doc.lines.truncate(a);
+    doc.lines.extend(region.lines.into_iter().chain(tail));
+    let (mut before, mut after) = (Vec::new(), Vec::new());
+    for mut link in std::mem::take(&mut doc.links) {
+        if link.range.start < start {
+            before.push(link);
+        } else if link.range.start >= old_end {
+            link.range = shift(&link.range, delta);
+            after.push(link);
+        }
+    }
+    for link in &mut region.links {
+        link.range = shift(&link.range, start as isize);
+    }
+    doc.links = before.into_iter().chain(region.links).chain(after).collect();
+}
+
+/// Whether the text has HTML blocks that blank lines don't end: `<!…`, `<?…`, `<script`, `<pre`, `<style`, `<textarea`.
+fn raw_html(text: &str) -> bool {
+    text.match_indices('<').any(|(ix, _)| {
+        let rest = &text.as_bytes()[ix + 1..];
+        matches!(rest.first(), Some(b'!' | b'?'))
+            || ["script", "pre", "style", "textarea"]
+                .iter()
+                .any(|tag| rest.get(..tag.len()).is_some_and(|name| name.eq_ignore_ascii_case(tag.as_bytes())))
+    })
+}
+
+fn shift(range: &Range<usize>, by: isize) -> Range<usize> {
+    range.start.wrapping_add_signed(by)..range.end.wrapping_add_signed(by)
+}
+
 /// Lines without any markdown.
 pub fn plain(src: &str) -> Doc {
-    let mut start = 0;
+    let (mut start, mut utf16) = (0, 0);
     let lines = src.split('\n').map(|text| {
         let line = Line {
             start,
+            utf16,
             content: start,
             end: start + text.len(),
             block: Block::Text,
@@ -150,6 +246,7 @@ pub fn plain(src: &str) -> Doc {
             hides: Vec::new(),
         };
         start = line.end + 1;
+        utf16 += text.encode_utf16().count() + 1;
         line
     });
     Doc { lines: lines.collect(), links: Vec::new(), words: 0 }
@@ -573,6 +670,29 @@ impl Doc {
 }
 
 impl Line {
+    /// Moves every offset by `by` bytes and `start` also by `by16` UTF-16 units.
+    fn shift(&mut self, by: isize, by16: isize) {
+        let move_range = |range: &mut Range<usize>| *range = shift(range, by);
+        self.start = self.start.wrapping_add_signed(by);
+        self.utf16 = self.utf16.wrapping_add_signed(by16);
+        self.content = self.content.wrapping_add_signed(by);
+        self.end = self.end.wrapping_add_signed(by);
+        if let Some((_, at)) = &mut self.marker {
+            *at = at.wrapping_add_signed(by);
+        }
+        for image in &mut self.images {
+            move_range(&mut image.range);
+            move_range(&mut image.width_range);
+        }
+        for (span, _) in &mut self.spans {
+            move_range(span);
+        }
+        for hide in &mut self.hides {
+            move_range(&mut hide.range);
+            move_range(&mut hide.reveal);
+        }
+    }
+
     /// The text to show for this line, given the selection that reveals syntax.
     pub fn display(&self, src: &str, selection: Option<&Range<usize>>) -> Display {
         let mut display = Display::default();
@@ -770,6 +890,45 @@ mod tests {
             targets,
             [("b.md", false), ("Note", true), ("https://x.org/a_b_c", false), ("https://y.org", false)]
         );
+    }
+
+    /// Updating after an edit must give exactly what parsing the whole text gives.
+    #[test]
+    fn updates_match_a_full_parse() {
+        let src = "# Title\n\nSome *text* with [a](b) and https://x.org.\nMore text\n===\n\n- item one\n\
+                   - [ ] task `code`\n\n    indented\n\nfirst para\n\n1. first\n\n2. second\n\nafter\n\n> quote\n\
+                   > more\n\nnext\n\n```rs\nlet a = 1;\n\nb\n```\n\nc\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n\
+                   Last para ![img|20](i.png) é🙂\n\nTail line\nEnd\n---\n\nz";
+        let same = |updated: &Doc, src: &str| {
+            let full = parse(src);
+            assert_eq!(format!("{:?}", updated.lines), format!("{:?}", full.lines), "{src:?}");
+            assert_eq!(format!("{:?}", updated.links), format!("{:?}", full.links), "{src:?}");
+            assert_eq!(updated.words, full.words, "{src:?}");
+        };
+        let boundaries: Vec<usize> = (0..=src.len()).filter(|ix| src.is_char_boundary(*ix)).collect();
+        let inserts = ["x", "\n", "\n\n", "```", "```\n", "- ", "# ", "> ", "|", "\t", "    ", "===\n", "a\n\nb", "🙂", "<pre>"];
+        for &at in &boundaries {
+            for insert in inserts {
+                let mut doc = parse(src);
+                let new = format!("{}{insert}{}", &src[..at], &src[at..]);
+                update(&mut doc, &new, at..at + insert.len(), "");
+                same(&doc, &new);
+            }
+            for &end in boundaries.iter().filter(|end| (at + 1..=at + 6).contains(*end)) {
+                for with in ["", "y\n"] {
+                    let mut doc = parse(src);
+                    let new = format!("{}{with}{}", &src[..at], &src[end..]);
+                    update(&mut doc, &new, at..at + with.len(), &src[at..end]);
+                    same(&doc, &new);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn lines_know_their_utf16_offset() {
+        let starts: Vec<_> = parse("a🙂\né\n\nb").lines.iter().map(|line| line.utf16).collect();
+        assert_eq!(starts, [0, 4, 6, 7]);
     }
 
     /// Every half-typed state of a document must parse, and offsets must survive a round trip.

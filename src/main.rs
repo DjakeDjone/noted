@@ -1,6 +1,7 @@
 mod caption;
 mod commands;
 mod editor;
+mod find;
 mod fonts;
 mod markdown;
 mod notes;
@@ -9,6 +10,7 @@ mod settings;
 mod theme;
 
 use editor::{Editor, EditorEvent};
+use find::{Find, FindClosed};
 use gpui::{prelude::*, *};
 use notes::{Entry, Note};
 use palette::{Palette, PaletteEvent};
@@ -20,7 +22,7 @@ const SAVE_DELAY: Duration = Duration::from_millis(500);
 
 actions!(
     noted,
-    [Quit, Save, SaveAs, NewNote, OpenPath, NextNote, PreviousNote, ToggleSidebar, TogglePalette, ToggleSettings]
+    [Quit, Save, SaveAs, NewNote, OpenPath, NextNote, PreviousNote, ToggleSidebar, TogglePalette, ToggleSettings, FindInNote, ReplaceInNote]
 );
 
 struct Workspace {
@@ -35,6 +37,7 @@ struct Workspace {
     sidebar: bool,
     palette: Option<Entity<Palette>>,
     settings: Option<Entity<Settings>>,
+    find: Option<Entity<Find>>,
     error: Option<SharedString>,
     save: Option<Task<()>>,
     /// Set once closing was refused because saving failed; the next attempt goes through.
@@ -77,6 +80,7 @@ impl Workspace {
             sidebar: true,
             palette: None,
             settings: None,
+            find: None,
             error: None,
             save: None,
             close_anyway: false,
@@ -94,11 +98,12 @@ impl Workspace {
         match note.read() {
             Ok(text) => {
                 self.note = note;
+                self.find = None;
                 if !self.is_draft() {
                     self.folder = self.note.folder();
                 }
                 self.editor.update(cx, |editor, cx| {
-                    editor.open(text.unwrap_or_default(), self.folder.clone(), cx)
+                    editor.open(text.unwrap_or_default(), self.note.path.clone(), self.folder.clone(), cx)
                 });
                 self.error = None;
                 self.update_title(window, cx);
@@ -282,7 +287,10 @@ impl Workspace {
         if !self.is_draft() {
             self.folder = self.note.folder();
         }
-        self.editor.update(cx, |editor, _| editor.set_directory(self.folder.clone()));
+        self.editor.update(cx, |editor, _| {
+            editor.set_directory(self.folder.clone());
+            editor.set_path(self.note.path.clone());
+        });
         self.update_title(window, cx);
         self.list_notes(cx);
     }
@@ -374,6 +382,23 @@ impl Workspace {
         })
         .detach();
         self.settings = Some(settings);
+    }
+
+    /// Opens the find bar, or focuses it; `replace` shows and focuses the replacement too.
+    fn find(&mut self, replace: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_palette(window, cx);
+        match &self.find {
+            Some(find) => find.update(cx, |find, cx| find.focus(replace, window, cx)),
+            None => {
+                let find = cx.new(|cx| Find::new(self.editor.clone(), replace, window, cx));
+                cx.subscribe_in(&find, window, |this, _, _: &FindClosed, window, cx| {
+                    this.find = None;
+                    this.close_palette(window, cx);
+                })
+                .detach();
+                self.find = Some(find);
+            }
+        }
     }
 
     /// Closes the menu and the settings, and gives the note the focus.
@@ -512,6 +537,8 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::toggle_sidebar))
             .on_action(cx.listener(Self::toggle_palette))
             .on_action(cx.listener(Self::toggle_settings))
+            .on_action(cx.listener(|this, _: &FindInNote, window, cx| this.find(false, window, cx)))
+            .on_action(cx.listener(|this, _: &ReplaceInNote, window, cx| this.find(true, window, cx)))
             .relative()
             .when(self.sidebar, |this| this.child(self.render_sidebar(cx)))
             .child(
@@ -522,6 +549,7 @@ impl Render for Workspace {
                     .relative()
                     .bg(theme::background())
                     .child(div().size_full().child(self.editor.clone()))
+                    .children(self.find.clone())
                     // Floats over the editor so the note gets the full height; the title is in the window's.
                     .child(
                         div()
@@ -739,5 +767,40 @@ mod tests {
         assert_eq!(names(cx), [("First".into(), false)]);
         assert_eq!(count(&drafts), 0);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui::test]
+    fn finds_and_replaces_in_the_note(cx: &mut TestAppContext) {
+        let folder = std::env::temp_dir().join(format!("noted-test-{}-find", std::process::id()));
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("Pear.md"), "Pear pear\npEAR").unwrap();
+        let (workspace, cx) = cx.add_window_view(|window, cx| {
+            commands::bind_keys(cx);
+            Workspace::new(folder.clone(), Some(folder.join("Pear.md")), folder.join("drafts"), window, cx)
+        });
+        cx.run_until_parked();
+        let state = |cx: &mut gpui::VisualTestContext| {
+            workspace.read_with(cx, |this, cx| {
+                let editor = this.editor.read(cx);
+                (editor.text().to_string(), editor.selection(), this.find.is_some())
+            })
+        };
+        cx.simulate_keystrokes("secondary-f");
+        cx.simulate_input("pear");
+        assert_eq!(state(cx), ("Pear pear\npEAR".into(), 0..4, true));
+        cx.simulate_keystrokes("enter");
+        assert_eq!(state(cx).1, 5..9);
+        cx.simulate_keystrokes("shift-enter");
+        assert_eq!(state(cx).1, 0..4);
+        cx.simulate_keystrokes(if cfg!(target_os = "macos") { "secondary-alt-f" } else { "secondary-h" });
+        cx.simulate_input("apple");
+        cx.simulate_keystrokes("enter");
+        assert_eq!(state(cx), ("apple pear\npEAR".into(), 6..10, true));
+        cx.simulate_keystrokes("secondary-alt-enter escape");
+        assert_eq!(state(cx).0, "apple apple\napple");
+        assert!(!state(cx).2);
+        cx.simulate_keystrokes("secondary-z");
+        assert_eq!(state(cx).0, "apple pear\npEAR");
+        fs::remove_dir_all(folder).unwrap();
     }
 }

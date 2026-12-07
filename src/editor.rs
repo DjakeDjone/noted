@@ -6,6 +6,7 @@ use crate::{
 };
 use gpui::{prelude::*, *};
 use std::{
+    collections::HashMap,
     fs,
     io::Write,
     ops::Range,
@@ -45,7 +46,7 @@ pub const TEXT: &str = "Note || Field";
 
 actions!(
     editor,
-    [Backspace, Delete, DeleteWord, Newline, Indent, Outdent, SelectAll, Cut, Copy, Paste, Undo, Redo, InsertLink, InsertImage, ToggleTask, DuplicateLines, DeleteLines]
+    [Backspace, Delete, DeleteWord, DeleteNextWord, Newline, Indent, Outdent, SelectAll, Cut, Copy, Paste, Undo, Redo, InsertLink, InsertImage, ToggleTask, DuplicateLines, DeleteLines]
 );
 
 #[derive(Clone, Copy, PartialEq)]
@@ -60,6 +61,8 @@ pub enum Motion {
     End,
     PageUp,
     PageDown,
+    ParagraphUp,
+    ParagraphDown,
     Start,
     Finish,
 }
@@ -111,6 +114,8 @@ pub fn bind_keys(cx: &mut App) {
         ("down".into(), Motion::Down, NOTE),
         ("pageup".into(), Motion::PageUp, NOTE),
         ("pagedown".into(), Motion::PageDown, NOTE),
+        ("ctrl-up".into(), Motion::ParagraphUp, NOTE),
+        ("ctrl-down".into(), Motion::ParagraphDown, NOTE),
         ("secondary-home".into(), Motion::Start, NOTE),
         ("secondary-end".into(), Motion::Finish, NOTE),
     ];
@@ -125,6 +130,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("shift-backspace", Backspace, Some(TEXT)),
         KeyBinding::new("delete", Delete, Some(TEXT)),
         KeyBinding::new(&format!("{word}-backspace"), DeleteWord, Some(TEXT)),
+        KeyBinding::new(&format!("{word}-delete"), DeleteNextWord, Some(TEXT)),
         KeyBinding::new("secondary-x", Cut, Some(TEXT)),
         KeyBinding::new("secondary-c", Copy, Some(TEXT)),
         KeyBinding::new("secondary-v", Paste, Some(TEXT)),
@@ -148,6 +154,13 @@ struct Edit {
     inserted: String,
     /// Anchor and head before the edit.
     before: (usize, usize),
+}
+
+/// A note's undo steps while another note is open, and the text they lead up to.
+struct History {
+    text: String,
+    undo: Vec<Edit>,
+    redo: Vec<Edit>,
 }
 
 struct Drag {
@@ -226,6 +239,9 @@ pub struct Editor {
     placeholder: &'static str,
     /// Directory that image paths are relative to.
     directory: PathBuf,
+    /// The open note, and the undo steps of the others opened before.
+    path: PathBuf,
+    histories: HashMap<PathBuf, History>,
 }
 
 /// One line of the document, laid out. Positions are relative to the top left of the line.
@@ -323,6 +339,8 @@ impl Editor {
             field: None,
             placeholder: "Start writing…",
             directory: PathBuf::new(),
+            path: PathBuf::new(),
+            histories: HashMap::new(),
         }
     }
 
@@ -352,10 +370,19 @@ impl Editor {
         self.doc.words
     }
 
-    pub fn open(&mut self, text: String, directory: PathBuf, cx: &mut Context<Self>) {
-        fonts::ensure(&text, cx);
-        self.doc = self.parse(&text);
-        self.text = text;
+    /// Opens the note at `path`. Its undo steps from earlier are kept, and changes made elsewhere
+    /// since then become one more step.
+    pub fn open(&mut self, text: String, path: PathBuf, directory: PathBuf, cx: &mut Context<Self>) {
+        let left = std::mem::replace(&mut self.path, path);
+        if !left.as_os_str().is_empty() {
+            let (undo, redo) = (std::mem::take(&mut self.undo), std::mem::take(&mut self.redo));
+            self.histories.insert(left, History { text: std::mem::take(&mut self.text), undo, redo });
+        }
+        let history = self.histories.remove(&self.path);
+        let base = history.as_ref().map_or(&text, |history| &history.text).clone();
+        fonts::ensure(&base, cx);
+        self.doc = self.parse(&base);
+        self.text = base;
         self.directory = directory;
         self.list.reset(self.doc.lines.len());
         (self.anchor, self.head) = (self.doc.lines[0].content, self.doc.lines[0].content);
@@ -368,9 +395,17 @@ impl Editor {
         self.coast = None;
         self.flash = None;
         self.restart_blink(cx);
-        self.undo.clear();
-        self.redo.clear();
+        (self.undo, self.redo) = history.map_or_else(Default::default, |history| (history.undo, history.redo));
+        self.merge = false;
+        if self.text != text {
+            self.reload(text, cx);
+        }
         cx.notify();
+    }
+
+    /// The open note was saved somewhere else and is now at `path`.
+    pub fn set_path(&mut self, path: PathBuf) {
+        self.path = path;
     }
 
     /// Selects a range and scrolls to it.
@@ -382,18 +417,30 @@ impl Editor {
         self.flash = Some((lines, Instant::now()));
     }
 
-    /// Replaces the text with a newer version from disk, keeping the view in place.
+    /// Replaces the text with a newer version from disk as one undo step, keeping the view in place.
     pub fn reload(&mut self, text: String, cx: &mut Context<Self>) {
-        let (head, scroll) = (self.head, self.list.logical_scroll_top());
-        self.open(text, self.directory.clone(), cx);
-        let head = self.clamp(self.text.floor_char_boundary(head));
-        (self.anchor, self.head) = (head, head);
-        self.list.scroll_to(scroll);
+        let old = &self.text;
+        let prefix = old.floor_char_boundary(old.bytes().zip(text.bytes()).take_while(|(a, b)| a == b).count());
+        let same_end = old.bytes().rev().zip(text.bytes().rev()).take_while(|(a, b)| a == b).count();
+        let suffix = old.len() - old.ceil_char_boundary(old.len() - same_end.min(old.len().min(text.len()) - prefix));
+        let changed = prefix..old.len() - suffix;
+        let new = &text[prefix..text.len() - suffix];
+        let moved = |offset: usize| match offset {
+            _ if offset <= changed.start => offset,
+            _ if offset >= changed.end => offset - changed.len() + new.len(),
+            _ => changed.start + new.len(),
+        };
+        let (selection, hidden) = ((moved(self.anchor), moved(self.head)), self.reveal.is_none());
+        self.step(changed, new, selection, cx);
+        if hidden {
+            self.reveal = None;
+        }
+        self.autoscroll = false;
     }
 
     // Selection
 
-    fn selection(&self) -> Range<usize> {
+    pub fn selection(&self) -> Range<usize> {
         self.anchor.min(self.head)..self.anchor.max(self.head)
     }
 
@@ -439,10 +486,12 @@ impl Editor {
             Motion::Right => self.next(self.head),
             Motion::WordLeft => self.previous_word(self.head),
             Motion::WordRight => self.next_word(self.head),
-            Motion::Up => self.vertical(-1, window),
-            Motion::Down => self.vertical(1, window),
-            Motion::PageUp => self.vertical(-self.page(), window),
-            Motion::PageDown => self.vertical(self.page(), window),
+            Motion::Up => self.vertical(false, px(0.), window),
+            Motion::Down => self.vertical(true, px(0.), window),
+            Motion::PageUp => self.vertical(false, self.page(), window),
+            Motion::PageDown => self.vertical(true, self.page(), window),
+            Motion::ParagraphUp => self.paragraph(false),
+            Motion::ParagraphDown => self.paragraph(true),
             Motion::Home | Motion::End => {
                 let ix = self.doc.line_at(self.head);
                 let shaped = self.shape(ix, window);
@@ -469,8 +518,23 @@ impl Editor {
         self.select(anchor, head, cx);
     }
 
-    fn page(&self) -> isize {
-        (self.list.viewport_bounds().size.height / px(27.)).max(2.) as isize - 1
+    /// How far a page moves: the view's height, less a line to keep in sight.
+    fn page(&self) -> Pixels {
+        self.list.viewport_bounds().size.height - px(27.)
+    }
+
+    /// The start of the next paragraph, or of this one or the one before.
+    fn paragraph(&self, down: bool) -> usize {
+        let lines = &self.doc.lines;
+        let blank = |ix: usize| self.text[lines[ix].start..lines[ix].end].trim().is_empty();
+        let starts = |ix: usize| !blank(ix) && (ix == 0 || blank(ix - 1));
+        let ix = self.doc.line_at(self.head);
+        let found = if down {
+            (ix + 1..lines.len()).find(|&ix| starts(ix))
+        } else {
+            (0..=ix).rev().find(|&ix| starts(ix) && lines[ix].content < self.head)
+        };
+        found.map_or(if down { self.text.len() } else { 0 }, |ix| lines[ix].content)
     }
 
     fn previous(&self, offset: usize) -> usize {
@@ -511,15 +575,19 @@ impl Editor {
             .map_or(line.end, |(ix, word)| offset + ix + word.len())
     }
 
-    /// Moves by visual rows, so wrapped lines behave like separate ones.
-    fn vertical(&mut self, rows: isize, window: &mut Window) -> usize {
+    /// Moves by visual rows, so wrapped lines behave like separate ones: one row, or as many as
+    /// it takes to cover `height`.
+    // shortcut: images aren't counted, so a page of them moves further; needs the list's item heights.
+    fn vertical(&mut self, down: bool, height: Pixels, window: &mut Window) -> usize {
         let mut ix = self.doc.line_at(self.head);
         let mut shaped = self.shape(ix, window);
         let index = shaped.display.to_display(self.head);
         let mut row = shaped.row_of(index);
         let goal_x = *self.goal_x.get_or_insert(shaped.position(index).x);
-        for _ in 0..rows.abs() {
-            if rows > 0 {
+        let mut moved = px(0.);
+        loop {
+            let line = ix;
+            if down {
                 if row + 1 < shaped.rows.len() {
                     row += 1;
                 } else if ix + 1 < self.doc.lines.len() {
@@ -537,6 +605,14 @@ impl Editor {
                 row = shaped.rows.len() - 1;
             } else {
                 return 0;
+            }
+            moved += shaped.line_height;
+            if ix != line {
+                // The space around the line: headings and code blocks have more.
+                moved += shaped.height - shaped.line_height * shaped.rows.len() as f32;
+            }
+            if moved >= height {
+                break;
             }
         }
         shaped.display.to_source(shaped.index_in_row(row, goal_x))
@@ -605,8 +681,12 @@ impl Editor {
         fonts::ensure(new, cx);
         let first = self.doc.line_at(range.start);
         let last = self.doc.line_at(range.end);
-        self.text.replace_range(range, new);
-        self.doc = self.parse(&self.text);
+        let removed = self.text[range.clone()].to_string();
+        self.text.replace_range(range.clone(), new);
+        match self.field {
+            Some(_) => self.doc = markdown::plain(&self.text),
+            None => markdown::update(&mut self.doc, &self.text, range.start..range.start + new.len(), &removed),
+        }
         let added = new.matches('\n').count();
         if last > first || added > 0 {
             self.list.splice(first + 1..last + 1, added);
@@ -624,6 +704,13 @@ impl Editor {
         let range = self.selection();
         let caret = range.start + new.len();
         self.edit(range, new, (caret, caret), cx);
+    }
+
+    /// Replaces the selection as an undo step of its own.
+    pub fn replace_selection(&mut self, new: &str, cx: &mut Context<Self>) {
+        self.merge = false;
+        self.insert(new, cx);
+        self.merge = false;
     }
 
     fn remove(&mut self, range: Range<usize>, cx: &mut Context<Self>) {
@@ -698,6 +785,14 @@ impl Editor {
             return self.backspace(&Backspace, window, cx);
         }
         self.remove(start..self.head, cx)
+    }
+
+    fn delete_next_word(&mut self, _: &DeleteNextWord, window: &mut Window, cx: &mut Context<Self>) {
+        let end = self.next_word(self.head);
+        if !self.selection().is_empty() || end <= self.head || self.text[self.head..end].contains('\n') {
+            return self.delete(&Delete, window, cx);
+        }
+        self.remove(self.head..end, cx)
     }
 
     fn newline(&mut self, _: &Newline, _: &mut Window, cx: &mut Context<Self>) {
@@ -796,7 +891,7 @@ impl Editor {
     }
 
     /// Applies replacements, given in order, as one undo step. The selection stays on its text.
-    fn rewrite(&mut self, changes: Vec<(Range<usize>, String)>, cx: &mut Context<Self>) {
+    pub fn rewrite(&mut self, changes: Vec<(Range<usize>, String)>, cx: &mut Context<Self>) {
         let (Some(first), Some(last)) = (changes.first(), changes.last()) else { return };
         let range = first.0.start..last.0.end;
         let mut new = String::new();
@@ -1022,19 +1117,19 @@ impl Editor {
         match saved {
             Ok(()) => {
                 let link = name.replace(' ', "%20");
-                self.merge = false;
-                self.insert(&format!("![]({link})"), cx);
-                self.merge = false;
+                let at = self.selection().start;
+                self.replace_selection(&format!("![]({link})"), cx);
                 if theme::captions() {
-                    self.describe(link, bytes.to_vec(), cx);
+                    self.describe(link, at, bytes.to_vec(), cx);
                 }
             }
             Err(error) => cx.emit(EditorEvent::Failed(format!("Can't save the image “{name}”: {error}"))),
         }
     }
 
-    /// Fills in the alt text of `![](link)` once the image is described, unless that link is gone by then.
-    fn describe(&mut self, link: String, bytes: Vec<u8>, cx: &mut Context<Self>) {
+    /// Fills in the alt text of the `![](link)` nearest to `near` once the image is described,
+    /// unless that link is gone by then.
+    fn describe(&mut self, link: String, near: usize, bytes: Vec<u8>, cx: &mut Context<Self>) {
         let directory = self.directory.clone();
         // Waits for the model if it is still downloading.
         let download = caption::download(cx);
@@ -1047,7 +1142,8 @@ impl Editor {
             this.update(cx, |this, cx| match caption {
                 Ok(caption) => {
                     let link = format!("![]({link})");
-                    let Some(at) = this.text.find(&link).filter(|_| this.directory == directory) else { return };
+                    let found = this.text.match_indices(&link).map(|(at, _)| at).min_by_key(|at| at.abs_diff(near));
+                    let Some(at) = found.filter(|_| this.directory == directory) else { return };
                     let at = at + 2;
                     let alt: String = caption.trim_end_matches('.').chars().filter(|c| !"[]\\".contains(*c)).collect();
                     let shift = |offset: usize| if offset >= at { offset + alt.len() } else { offset };
@@ -1101,10 +1197,8 @@ impl Editor {
             let extension = image.format.mime_type().trim_start_matches("image/").trim_end_matches("+xml");
             self.add_image(&format!("pasted-{millis}.{extension}"), &image.bytes, cx);
         } else if let Some(text) = item.text() {
-            self.merge = false;
             let line_break = if self.field.is_some() { " " } else { "\n" };
-            self.insert(&text.replace("\r\n", "\n").replace('\n', line_break), cx);
-            self.merge = false;
+            self.replace_selection(&text.replace("\r\n", "\n").replace('\n', line_break), cx);
         }
     }
 
@@ -1894,25 +1988,32 @@ impl Editor {
 
     // UTF-16 offsets, as used by input methods
 
+    /// Counts from the start of the line, which knows its own UTF-16 offset.
+    fn byte_offset(&self, utf16: usize) -> usize {
+        let lines = &self.doc.lines;
+        let line = &lines[lines.partition_point(|line| line.utf16 <= utf16).saturating_sub(1)];
+        let mut units = line.utf16;
+        for (ix, c) in self.text[line.start..].char_indices() {
+            if units >= utf16 {
+                return line.start + ix;
+            }
+            units += c.len_utf16();
+        }
+        self.text.len()
+    }
+
+    fn utf16_offset(&self, offset: usize) -> usize {
+        let line = &self.doc.lines[self.doc.line_at(offset)];
+        line.utf16 + self.text[line.start..offset].encode_utf16().count()
+    }
+
     fn byte_range(&self, range: &Range<usize>) -> Range<usize> {
-        let convert = |target: usize| {
-            let mut units = 0;
-            self.text
-                .char_indices()
-                .find(|(_, c)| {
-                    let found = units >= target;
-                    units += c.len_utf16();
-                    found
-                })
-                .map_or(self.text.len(), |(ix, _)| ix)
-        };
-        let start = convert(range.start);
-        start..convert(range.end).max(start)
+        let start = self.byte_offset(range.start);
+        start..self.byte_offset(range.end).max(start)
     }
 
     fn utf16_range(&self, range: &Range<usize>) -> Range<usize> {
-        let start = self.text[..range.start].encode_utf16().count();
-        start..start + self.text[range.clone()].encode_utf16().count()
+        self.utf16_offset(range.start)..self.utf16_offset(range.end)
     }
 
     /// The range an input method means: the one given, else the marked text, else the selection.
@@ -1964,6 +2065,19 @@ impl EntityInputHandler for Editor {
         cx: &mut Context<Self>,
     ) {
         let range = self.input_range(range);
+        // Typing a delimiter over selected text wraps it, and the text stays selected for another.
+        let close = match new {
+            "*" | "_" | "`" | "~" => Some(new),
+            "[" => Some("]"),
+            "(" => Some(")"),
+            _ => None,
+        };
+        if let Some(close) = close.filter(|_| self.field.is_none() && !range.is_empty() && range == self.selection()) {
+            let wrapped = format!("{new}{}{close}", &self.text[range.clone()]);
+            let inner = (range.start + new.len(), range.end + new.len());
+            let selection = if self.anchor > self.head { (inner.1, inner.0) } else { inner };
+            return self.step(range, &wrapped, selection, cx);
+        }
         let caret = range.start + new.len();
         self.edit(range, new, (caret, caret), cx);
     }
@@ -1987,14 +2101,23 @@ impl EntityInputHandler for Editor {
         }
     }
 
+    /// Where the text is on screen, for the input method's window. The caret if it's out of view.
     fn bounds_for_range(
         &mut self,
-        _: Range<usize>,
+        range: Range<usize>,
         _: Bounds<Pixels>,
-        _: &mut Window,
+        window: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
-        self.caret_bounds
+        let range = self.byte_range(&range);
+        let ix = self.doc.line_at(range.start);
+        let Some(item) = self.list.bounds_for_item(ix) else { return self.caret_bounds };
+        let shaped = self.shape(ix, window);
+        let end = shaped.display.to_display(range.end.min(self.doc.lines[ix].end));
+        let rect = shaped.rects(shaped.display.to_display(range.start)..end).into_iter().next()?;
+        // Lines are centered in the list, as `offset_at` assumes too.
+        let left = (self.list.viewport_bounds().size.width - self.column(window)) / 2.;
+        Some(Bounds::new(item.origin + point(left, px(0.)) + rect.origin, rect.size))
     }
 
     fn character_index_for_point(
@@ -2047,6 +2170,7 @@ impl Render for Editor {
             .on_action(cx.listener(Self::backspace))
             .on_action(cx.listener(Self::delete))
             .on_action(cx.listener(Self::delete_word))
+            .on_action(cx.listener(Self::delete_next_word))
             .on_action(cx.listener(Self::newline))
             .on_action(cx.listener(Self::indent))
             .on_action(cx.listener(Self::outdent))
@@ -2120,7 +2244,7 @@ mod tests {
     // Not `super::*`: gpui's own `test` attribute would shadow the built-in one.
     use super::Editor;
     use crate::commands::bind_keys;
-    use gpui::{Entity, TestAppContext, VisualTestContext, px};
+    use gpui::{Bounds, Entity, EntityInputHandler, TestAppContext, VisualTestContext, px};
     use std::{path::PathBuf, time::Duration};
 
     /// An editor with `text` open and focused.
@@ -2128,7 +2252,7 @@ mod tests {
         cx.add_window_view(|window, cx| {
             bind_keys(cx);
             let mut editor = Editor::new(px(0.), cx);
-            editor.open(text.into(), PathBuf::new(), cx);
+            editor.open(text.into(), PathBuf::new(), PathBuf::new(), cx);
             window.focus(&editor.focus);
             editor
         })
@@ -2218,7 +2342,7 @@ mod tests {
         assert_eq!(std::fs::read(folder.join("note/a.png")).unwrap(), b"png");
         editor.update(cx, |editor, cx| {
             let mut moved = |text: &str, image: std::ops::Range<usize>, to: usize| {
-                editor.open(text.into(), PathBuf::new(), cx);
+                editor.open(text.into(), PathBuf::new(), PathBuf::new(), cx);
                 editor.move_image(image, to, cx);
                 editor.text.clone()
             };
@@ -2473,5 +2597,66 @@ mod tests {
         assert!(!blink(cx));
         cx.simulate_input("!");
         assert!(editor.read_with(cx, |editor, _| editor.caret_on));
+    }
+
+    #[gpui::test]
+    fn each_note_keeps_its_undo_steps(cx: &mut TestAppContext) {
+        let (editor, cx) = open(cx, "");
+        let text = |cx: &mut VisualTestContext| editor.read_with(cx, |editor, _| editor.text.clone());
+        editor.update(cx, |editor, cx| {
+            let (a, b) = (PathBuf::from("a.md"), PathBuf::from("b.md"));
+            editor.open("one".into(), a.clone(), PathBuf::new(), cx);
+            editor.select(3, 3, cx);
+            editor.insert(" two", cx);
+            editor.open("x".into(), b, PathBuf::new(), cx);
+            assert!(editor.undo.is_empty());
+            // Back to a, which changed elsewhere meanwhile: that change is one more step.
+            editor.open("zero one two".into(), a, PathBuf::new(), cx);
+        });
+        assert_eq!(text(cx), "zero one two");
+        cx.simulate_keystrokes("secondary-z");
+        assert_eq!(text(cx), "one two");
+        cx.simulate_keystrokes("secondary-z");
+        assert_eq!(text(cx), "one");
+    }
+
+    #[gpui::test]
+    fn keys_for_words_paragraphs_and_wrapping(cx: &mut TestAppContext) {
+        assert_eq!(press(cx, "|one two", &["ctrl-delete"]), "| two");
+        assert_eq!(press(cx, "one|\ntwo", &["ctrl-delete"]), "one|two");
+        assert_eq!(press(cx, "a|\nb\n\nc\nd\n\ne", &["ctrl-down"]), "a\nb\n\n|c\nd\n\ne");
+        assert_eq!(press(cx, "a\n\nc\nd|", &["ctrl-up"]), "a\n\n|c\nd");
+        assert_eq!(press(cx, "a\n\n|c\nd", &["ctrl-up"]), "|a\n\nc\nd");
+        assert_eq!(press(cx, "|a\n\nb", &["ctrl-shift-down"]), "|a\n\n|b");
+        assert_eq!(press(cx, "|ab", &["shift-end", "'*'", "'*'"]), "**|ab|**");
+        assert_eq!(press(cx, "|ab", &["shift-end", "'['"]), "[|ab|]");
+        assert_eq!(press(cx, "|ab", &["shift-end", "'x'"]), "x|");
+    }
+
+    #[gpui::test]
+    fn pages_move_by_height(cx: &mut TestAppContext) {
+        let mut moved = |line: &str| {
+            let after = press(cx, &format!("|{}", format!("{line}\n").repeat(200)), &["pagedown"]);
+            after[..after.find('|').unwrap()].matches('\n').count()
+        };
+        let (plain, headings) = (moved("line"), moved("# heading"));
+        assert!(plain > headings * 2 && headings > 1, "{plain} lines vs {headings} headings");
+    }
+
+    #[gpui::test]
+    fn input_methods_get_offsets_and_bounds(cx: &mut TestAppContext) {
+        let (editor, cx) = open(cx, "a🙂\nb é\n\n🙂c");
+        cx.run_until_parked();
+        editor.update_in(cx, |editor, window, cx| {
+            let text = editor.text.clone();
+            for ix in (0..=text.len()).filter(|ix| text.is_char_boundary(*ix)) {
+                let utf16 = text[..ix].encode_utf16().count();
+                assert_eq!(editor.utf16_range(&(ix..ix)), utf16..utf16);
+                assert_eq!(editor.byte_range(&(utf16..utf16)), ix..ix);
+            }
+            let first = editor.bounds_for_range(0..1, Bounds::default(), window, cx).unwrap();
+            let second = editor.bounds_for_range(4..5, Bounds::default(), window, cx).unwrap(); // "b"
+            assert!(first.size.width > px(0.) && second.top() > first.top());
+        });
     }
 }
