@@ -208,6 +208,8 @@ pub struct Editor {
     remeasured: bool,
     /// A scrollbar drag: the mouse's y and the scroll offset when it began.
     thumb_drag: Option<(Pixels, Pixels)>,
+    /// The width the lines were last measured at.
+    width: Pixels,
     caret_bounds: Option<Bounds<Pixels>>,
     caret_on: bool,
     blink: Task<()>,
@@ -308,6 +310,7 @@ impl Editor {
             swipe_end: Task::ready(()),
             remeasured: false,
             thumb_drag: None,
+            width: px(0.),
             caret_bounds: None,
             caret_on: true,
             blink: Task::ready(()),
@@ -1474,6 +1477,16 @@ impl Editor {
         window.on_next_frame(|window, _| window.refresh());
     }
 
+    /// gpui forgets every line's height when the width changes and measures only the visible ones again,
+    /// so the rest would count as 0 px and scrolling would stop early: measure them all.
+    fn remeasure(&mut self, width: Pixels) {
+        if std::mem::replace(&mut self.width, width) != width {
+            let top = self.list.logical_scroll_top();
+            self.list.reset(self.doc.lines.len());
+            self.list.scroll_to(top);
+        }
+    }
+
     /// How far the note is scrolled down, in pixels.
     fn scroll_offset(&self) -> Pixels {
         -self.list.scroll_px_offset_for_scrollbar().y
@@ -2058,6 +2071,13 @@ impl Render for Editor {
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
                 this.drop_files(paths.paths(), window.mouse_position(), window, cx);
             }))
+            // Before the list, so it lays out with every line measured.
+            .child({
+                let editor = editor.clone();
+                canvas(move |bounds, _, cx| editor.update(cx, |editor, _| editor.remeasure(bounds.size.width)), |_, _, _, _| {})
+                    .absolute()
+                    .size_full()
+            })
             .child(list(self.list.clone(), cx.processor(Self::render_line)).size_full())
             .child(
                 canvas(
@@ -2318,6 +2338,19 @@ mod tests {
             assert_eq!(editor.selection(), 0..0, "the drag didn't select text");
             assert!((editor.scroll_offset() - max).abs() < px(1.), "dragged to the end");
         });
+    }
+
+    #[gpui::test]
+    fn resizing_keeps_the_whole_note_scrollable(cx: &mut TestAppContext) {
+        use gpui::size;
+        let (editor, cx) = open(cx, &"line\n".repeat(300));
+        cx.run_until_parked();
+        let max = |cx: &mut VisualTestContext| editor.read_with(cx, |editor, _| editor.list.max_offset_for_scrollbar().height);
+        let before = max(cx);
+        cx.simulate_resize(size(px(700.), px(600.)));
+        cx.run_until_parked();
+        // gpui forgets every line's height when the width changes, so lines off screen would count as 0 px.
+        assert!(max(cx) > before / 2., "still scrolls through the whole note: {:?} vs {before:?}", max(cx));
     }
 
     #[gpui::test]
