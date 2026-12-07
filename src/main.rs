@@ -491,7 +491,6 @@ impl Render for Workspace {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let editor = self.editor.read(cx);
         let words = editor.words();
-        let title = self.title(cx);
         let dirty = self.note.is_dirty(editor.text());
         div()
             .size_full()
@@ -520,30 +519,18 @@ impl Render for Workspace {
                     .flex_1()
                     .min_w_0()
                     .h_full()
-                    .flex()
-                    .flex_col()
+                    .relative()
                     .bg(theme::background())
+                    .child(div().size_full().child(self.editor.clone()))
+                    // Floats over the editor so the note gets the full height; the title is in the window's.
                     .child(
                         div()
-                            .h(px(52.))
-                            .flex_none()
-                            .px(px(24.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .gap(px(8.))
-                            .text_color(theme::muted())
-                            .child(div().truncate().child(title))
-                            .when(dirty, |this| {
-                                this.child(div().size(px(6.)).flex_none().rounded_full().bg(theme::accent()))
-                            }),
-                    )
-                    .child(div().flex_1().min_h_0().child(self.editor.clone()))
-                    .child(
-                        div()
-                            .h(px(32.))
-                            .flex_none()
-                            .px(px(20.))
+                            .absolute()
+                            .bottom_0()
+                            .left_0()
+                            .right_0()
+                            .h(px(28.))
+                            .px(px(12.))
                             .flex()
                             .items_center()
                             .justify_between()
@@ -553,6 +540,9 @@ impl Render for Workspace {
                             .child(
                                 div()
                                     .truncate()
+                                    .px(px(8.))
+                                    .rounded(px(6.))
+                                    .bg(theme::background())
                                     .text_color(theme::error())
                                     .children(self.error.clone()),
                             )
@@ -560,7 +550,14 @@ impl Render for Workspace {
                                 div()
                                     .flex_none()
                                     .flex()
+                                    .items_center()
                                     .gap(px(16.))
+                                    .px(px(8.))
+                                    .rounded(px(6.))
+                                    .bg(theme::background())
+                                    .when(dirty, |this| {
+                                        this.child(div().size(px(6.)).rounded_full().bg(theme::accent()))
+                                    })
                                     .child(
                                         div()
                                             .id("search")

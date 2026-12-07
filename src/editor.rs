@@ -22,9 +22,22 @@ const CODE_INSET: Pixels = px(16.);
 const CODE_PADDING: f32 = 6.;
 const TOP: Pixels = px(32.);
 const BOTTOM: Pixels = px(220.);
-const SCROLL_MARGIN: Pixels = px(24.);
+// Keeps the caret clear of the floating status bar.
+const SCROLL_MARGIN: Pixels = px(36.);
 const BLINK: Duration = Duration::from_millis(530);
 const FLASH: Duration = Duration::from_millis(900);
+const GLIDE: Duration = Duration::from_millis(150);
+/// One mouse wheel line, and how long a wheel step takes.
+const WHEEL_LINE: Pixels = px(20.);
+const WHEEL_GLIDE: Duration = Duration::from_millis(120);
+/// How far back touchpad movement counts towards a fling's speed.
+const SWIPE_SAMPLE: Duration = Duration::from_millis(60);
+/// gpui doesn't report fingers lifting off the touchpad, so a pause this long stands in for it.
+const SWIPE_PAUSE: Duration = Duration::from_millis(40);
+/// Time for a fling to lose about two thirds of its speed.
+const FRICTION: f32 = 0.325;
+/// Space the scrollbar leaves at the bottom for the floating status bar.
+const SCROLLBAR_BOTTOM: Pixels = px(32.);
 
 /// Key contexts: a note being edited, and any text field.
 pub const NOTE: &str = "Note";
@@ -149,6 +162,14 @@ struct Drag {
     image: Option<Range<usize>>,
 }
 
+/// Scrolling that carries on by itself, in pixels from the top.
+enum Coast {
+    /// Eases from one offset to another: a jump to the caret, or a mouse wheel step.
+    Glide { from: Pixels, to: Pixels, start: Instant, duration: Duration },
+    /// Keeps a touchpad swipe going after the fingers lift, slowing down. Speed in pixels per second.
+    Fling { velocity: f32, last: Instant },
+}
+
 /// An image being resized by its handle.
 struct Resize {
     line: usize,
@@ -177,6 +198,16 @@ pub struct Editor {
     resize: Option<Resize>,
     over_link: bool,
     autoscroll: bool,
+    coast: Option<Coast>,
+    /// Where coasting last left the view, to notice anything else scrolling it meanwhile.
+    coast_at: Pixels,
+    /// Recent touchpad movements, to fling at their speed once they stop.
+    swipe: Vec<(Instant, Pixels)>,
+    swipe_end: Task<()>,
+    /// Lines were measured again for the pending autoscroll.
+    remeasured: bool,
+    /// A scrollbar drag: the mouse's y and the scroll offset when it began.
+    thumb_drag: Option<(Pixels, Pixels)>,
     caret_bounds: Option<Bounds<Pixels>>,
     caret_on: bool,
     blink: Task<()>,
@@ -271,12 +302,19 @@ impl Editor {
             resize: None,
             over_link: false,
             autoscroll: false,
+            coast: None,
+            coast_at: px(0.),
+            swipe: Vec::new(),
+            swipe_end: Task::ready(()),
+            remeasured: false,
+            thumb_drag: None,
             caret_bounds: None,
             caret_on: true,
             blink: Task::ready(()),
             active: false,
             flash: None,
-            list: ListState::new(1, ListAlignment::Top, px(400.)),
+            // Lines not laid out yet would count as 0 px tall, so scrolling would stop early and then jump.
+            list: ListState::new(1, ListAlignment::Top, px(400.)).measure_all(),
             focus: cx.focus_handle(),
             inset,
             field: None,
@@ -324,6 +362,7 @@ impl Editor {
         self.drag = None;
         self.resize = None;
         self.autoscroll = false;
+        self.coast = None;
         self.flash = None;
         self.restart_blink(cx);
         self.undo.clear();
@@ -1170,6 +1209,7 @@ impl Editor {
     }
 
     fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.coast = None;
         window.focus(&self.focus);
         let (offset, on_text) = self.offset_at(event.position, window);
         let selection = self.selection();
@@ -1240,6 +1280,10 @@ impl Editor {
     }
 
     fn mouse_up(&mut self, event: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.thumb_drag.take().is_some() {
+            self.list.scrollbar_drag_ended();
+            return cx.notify();
+        }
         if let Some(resize) = self.resize.take() {
             return self.set_width(resize.line, resize.image, resize.width, cx);
         }
@@ -1399,17 +1443,173 @@ impl Editor {
         let caret = shaped.position(shaped.display.to_display(self.head)).y;
         let viewport = self.list.viewport_bounds();
         let margin = if self.field.is_some() { px(0.) } else { SCROLL_MARGIN };
-        match self.list.bounds_for_item(ix).map(|bounds| bounds.top() + caret) {
+        let bounds = self.list.bounds_for_item(ix);
+        let top = self.list.logical_scroll_top();
+        // Lines just inserted below aren't measured yet, so pixel offsets past them would be off: measure first.
+        if bounds.is_none() && ix > top.item_ix && self.field.is_none() && !std::mem::take(&mut self.remeasured) {
+            self.remeasured = true;
+            self.autoscroll = true;
+            self.list.reset(self.doc.lines.len());
+            self.list.scroll_to(top);
+            return window.on_next_frame(|window, _| window.refresh());
+        }
+        self.remeasured = false;
+        let before = self.scroll_offset();
+        match bounds.map(|bounds| bounds.top() + caret) {
             Some(y) if y + shaped.line_height + margin > viewport.bottom() => {
                 self.list.scroll_by(y + shaped.line_height + margin - viewport.bottom())
             }
-            Some(y) if y - margin >= viewport.top() || self.list.logical_scroll_top().item_ix != ix => return,
+            Some(y) if y - margin >= viewport.top() || top.item_ix != ix => return,
             _ => {
                 let offset_in_item = (caret - margin).max(px(0.));
                 self.list.scroll_to(ListOffset { item_ix: ix, offset_in_item });
             }
         }
+        // Longer jumps glide there, so it's clear where the view went.
+        let after = self.scroll_offset();
+        if self.field.is_none() && (self.coast.is_some() || (after - before).abs() > shaped.line_height * 2.) {
+            self.set_scroll_offset(before);
+            self.start_coast(Coast::Glide { from: before, to: after, start: Instant::now(), duration: GLIDE });
+        }
         window.on_next_frame(|window, _| window.refresh());
+    }
+
+    /// How far the note is scrolled down, in pixels.
+    fn scroll_offset(&self) -> Pixels {
+        -self.list.scroll_px_offset_for_scrollbar().y
+    }
+
+    fn set_scroll_offset(&self, offset: Pixels) {
+        self.list.set_offset_from_scrollbar(point(px(0.), -offset.max(px(0.))));
+    }
+
+    fn start_coast(&mut self, coast: Coast) {
+        self.coast_at = self.scroll_offset();
+        self.coast = Some(coast);
+    }
+
+    /// Advances coasting by one frame.
+    fn step_coast(&mut self, window: &mut Window) {
+        let current = self.scroll_offset();
+        let Some(coast) = &mut self.coast else { return };
+        // Anything else scrolling meanwhile takes over.
+        if (current - self.coast_at).abs() > px(0.5) {
+            self.coast = None;
+            return;
+        }
+        let (offset, done) = match coast {
+            Coast::Glide { from, to, start, duration } => {
+                let t = (start.elapsed().as_secs_f32() / duration.as_secs_f32()).min(1.);
+                (*from + (*to - *from) * (1. - (1. - t).powi(3)), t >= 1.)
+            }
+            Coast::Fling { velocity, last } => {
+                let elapsed = last.elapsed().as_secs_f32();
+                *last = Instant::now();
+                let offset = current + px(*velocity * elapsed);
+                *velocity *= (-elapsed / FRICTION).exp();
+                (offset, velocity.abs() < 20.)
+            }
+        };
+        self.set_scroll_offset(offset);
+        self.coast_at = self.scroll_offset();
+        // Finished, or held up at either end.
+        if done || (self.coast_at - offset).abs() > px(0.5) {
+            self.coast = None;
+        } else {
+            window.request_animation_frame();
+        }
+    }
+
+    /// Takes over scrolling from the list: wheel steps glide, and touchpad swipes fling.
+    fn scroll_wheel(&mut self, event: &ScrollWheelEvent, cx: &mut Context<Self>) {
+        match event.delta {
+            ScrollDelta::Lines(lines) => {
+                let from = self.scroll_offset();
+                let base = match self.coast {
+                    Some(Coast::Glide { to, .. }) => to,
+                    _ => from,
+                };
+                let to = (base - WHEEL_LINE * lines.y).clamp(px(0.), self.list.max_offset_for_scrollbar().height);
+                self.start_coast(Coast::Glide { from, to, start: Instant::now(), duration: WHEEL_GLIDE });
+            }
+            ScrollDelta::Pixels(delta) => {
+                self.coast = None;
+                let now = Instant::now();
+                self.swipe.retain(|(at, _)| now - *at < SWIPE_SAMPLE);
+                self.swipe.push((now, delta.y));
+                self.set_scroll_offset(self.scroll_offset() - delta.y);
+                self.swipe_end = cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(SWIPE_PAUSE).await;
+                    this.update(cx, |this, cx| this.fling(cx)).ok();
+                });
+            }
+        }
+        cx.notify();
+    }
+
+    /// Carries on a touchpad swipe that just stopped, at the speed it had.
+    fn fling(&mut self, cx: &mut Context<Self>) {
+        let swipe = std::mem::take(&mut self.swipe);
+        // Each movement happened since the one before, so the first only marks the start.
+        let (Some((start, _)), Some((end, _))) = (swipe.first(), swipe.last()) else { return };
+        let span = (*end - *start).as_secs_f32();
+        if span < 0.005 {
+            return;
+        }
+        let moved: f32 = swipe[1..].iter().map(|(_, delta)| f32::from(*delta)).sum();
+        let velocity = (-moved / span).clamp(-8000., 8000.);
+        if velocity.abs() > 100. {
+            self.start_coast(Coast::Fling { velocity, last: Instant::now() });
+            cx.notify();
+        }
+    }
+
+    fn drag_thumb(&mut self, y: Pixels, cx: &mut Context<Self>) {
+        let (Some((from, offset)), Some((track, thumb, max))) = (self.thumb_drag, self.scrollbar()) else { return };
+        self.set_scroll_offset(offset + (y - from) * (max / (track - thumb).max(px(1.))));
+        cx.notify();
+    }
+
+    /// The scrollbar's track and thumb heights and the furthest scroll offset, when the note overflows.
+    fn scrollbar(&self) -> Option<(Pixels, Pixels, Pixels)> {
+        let max = self.list.max_offset_for_scrollbar().height;
+        let viewport = self.list.viewport_bounds().size.height;
+        let track = viewport - SCROLLBAR_BOTTOM - px(4.);
+        if self.field.is_some() || max <= px(0.) || track <= px(0.) {
+            return None;
+        }
+        let thumb = (track * (viewport / (viewport + max))).max(px(24.)).min(track);
+        Some((track, thumb, max))
+    }
+
+    fn render_scrollbar(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let (track, thumb, max) = self.scrollbar()?;
+        let top = (track - thumb) * (self.scroll_offset() / max).clamp(0., 1.);
+        let dragging = self.thumb_drag.is_some();
+        Some(
+            div()
+                .id("scrollbar")
+                .absolute()
+                .top(px(4.) + top)
+                .right(px(3.))
+                .w(px(6.))
+                .h(thumb)
+                .rounded_full()
+                .cursor(CursorStyle::Arrow)
+                .bg(theme::muted())
+                .opacity(if dragging { 0.7 } else { 0.35 })
+                .hover(|style| style.opacity(0.7))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.coast = None;
+                        this.list.scrollbar_drag_started();
+                        this.thumb_drag = Some((event.position.y, this.scroll_offset()));
+                        cx.notify();
+                    }),
+                ),
+        )
     }
 
     fn render_line(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -1498,10 +1698,12 @@ impl Editor {
                 // gpui keeps an image's full height when its width is limited, so size it here.
                 let resource = Resource::Path(path.clone().into());
                 let loaded = window.use_asset::<ImgResourceLoader>(&resource, cx);
-                let (width, height) = loaded.and_then(Result::ok).map_or((0., 0.), |image| {
-                    let size = image.size(0);
-                    (i32::from(size.width) as f32, i32::from(size.height) as f32)
-                });
+                // Until it's decoded, the file header gives the size, so the line doesn't grow when it appears.
+                let size = match loaded {
+                    Some(loaded) => loaded.ok().map(|image| image.size(0)).map(|size| (i32::from(size.width) as u32, i32::from(size.height) as u32)),
+                    None => ::image::image_dimensions(&path).ok(),
+                };
+                let (width, height) = size.map_or((0., 0.), |(width, height)| (width as f32, height as f32));
                 let resizing = self.resize.as_ref().filter(|resize| (resize.line, resize.image) == (ix, n));
                 let chosen = resizing.map(|resize| f32::from(resize.width)).or(image.width);
                 let scale = match chosen {
@@ -1817,6 +2019,7 @@ impl Focusable for Editor {
 impl Render for Editor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.active = self.focus.is_focused(window) && window.is_window_active();
+        self.step_coast(window);
         let editor = cx.entity();
         div()
             .size_full()
@@ -1858,17 +2061,37 @@ impl Render for Editor {
             .child(list(self.list.clone(), cx.processor(Self::render_line)).size_full())
             .child(
                 canvas(
-                    |_, _, _| {},
-                    move |bounds, _, window, cx| {
+                    |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+                    move |bounds, hitbox, window, cx| {
                         let focus = editor.read(cx).focus.clone();
+                        if editor.read(cx).field.is_none() {
+                            // Registered after the list's own handler, so it runs first and replaces it.
+                            let scrolled = editor.clone();
+                            window.on_mouse_event(move |event: &ScrollWheelEvent, phase, window, cx| {
+                                if phase == DispatchPhase::Bubble && hitbox.should_handle_scroll(window) {
+                                    cx.stop_propagation();
+                                    scrolled.update(cx, |editor, cx| editor.scroll_wheel(event, cx));
+                                }
+                            });
+                        }
                         let handler = ElementInputHandler::new(bounds, editor.clone());
                         window.handle_input(&focus, handler, cx);
+                        // Window-wide, so the scrollbar keeps following the mouse outside the editor.
+                        let dragged = editor.clone();
+                        window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                            if phase == DispatchPhase::Bubble {
+                                dragged.update(cx, |editor, cx| editor.drag_thumb(event.position.y, cx));
+                            }
+                        });
                         editor.update(cx, |editor, _| editor.scroll_to_caret(window));
                     },
                 )
                 .absolute()
+                .top_0()
+                .left_0()
                 .size_full(),
             )
+            .children(self.render_scrollbar(cx))
     }
 }
 
@@ -1878,7 +2101,7 @@ mod tests {
     use super::Editor;
     use crate::commands::bind_keys;
     use gpui::{Entity, TestAppContext, VisualTestContext, px};
-    use std::path::PathBuf;
+    use std::{path::PathBuf, time::Duration};
 
     /// An editor with `text` open and focused.
     fn open<'a>(cx: &'a mut TestAppContext, text: &str) -> (Entity<Editor>, &'a mut VisualTestContext) {
@@ -2011,6 +2234,90 @@ mod tests {
         });
         cx.simulate_keystrokes("secondary-z secondary-z");
         editor.update(cx, |editor, _| assert_eq!(editor.text, "two one three"));
+    }
+
+    #[gpui::test]
+    fn pasting_far_glides_to_the_caret(cx: &mut TestAppContext) {
+        let (editor, cx) = open(cx, "start");
+        editor.update(cx, |editor, cx| editor.select(5, 5, cx));
+        cx.run_until_parked();
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string("\nline".repeat(200)));
+        cx.simulate_keystrokes("secondary-v");
+        let mut glided = false;
+        for _ in 0..100 {
+            cx.update(|window, _| window.refresh());
+            cx.run_until_parked();
+            let gliding = editor.read_with(cx, |editor, _| editor.coast.is_some());
+            glided |= gliding;
+            if glided && !gliding {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(glided);
+        editor.update(cx, |editor, _| {
+            assert!(editor.coast.is_none());
+            let last = editor.list.bounds_for_item(editor.doc.lines.len() - 1).unwrap();
+            assert!(last.top() < editor.list.viewport_bounds().bottom(), "the caret's line is in view");
+        });
+    }
+
+    #[gpui::test]
+    fn wheel_steps_glide_and_swipes_fling(cx: &mut TestAppContext) {
+        use gpui::{Modifiers, ScrollDelta, ScrollWheelEvent, TouchPhase, point};
+        let (editor, cx) = open(cx, &"line\n".repeat(300));
+        // Hovering first, as a real wheel would be.
+        cx.simulate_mouse_move(point(px(300.), px(300.)), None, Modifiers::none());
+        cx.run_until_parked();
+        let scroll = |delta: ScrollDelta, cx: &mut VisualTestContext| {
+            let position = point(px(300.), px(300.));
+            cx.simulate_event(ScrollWheelEvent { position, delta, modifiers: Modifiers::none(), touch_phase: TouchPhase::Moved });
+        };
+        // Lets animation frames run until scrolling comes to rest, and returns where.
+        let settle = |cx: &mut VisualTestContext| {
+            for _ in 0..200 {
+                cx.update(|window, _| window.refresh());
+                cx.run_until_parked();
+                if editor.read_with(cx, |editor, _| editor.coast.is_none()) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            editor.read_with(cx, |editor, _| editor.scroll_offset())
+        };
+        // A wheel notch (three lines) glides rather than jumps.
+        scroll(ScrollDelta::Lines(point(0., -3.)), cx);
+        assert!(editor.read_with(cx, |editor, _| editor.coast.is_some()));
+        assert_eq!(settle(cx), px(60.));
+        // A swipe keeps going after its last movement.
+        for _ in 0..6 {
+            scroll(ScrollDelta::Pixels(point(px(0.), px(-30.))), cx);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let lifted = editor.read_with(cx, |editor, _| editor.scroll_offset());
+        assert_eq!(lifted, px(240.));
+        cx.executor().advance_clock(super::SWIPE_PAUSE);
+        cx.run_until_parked();
+        assert!(settle(cx) > lifted + px(100.), "it flung on");
+    }
+
+    #[gpui::test]
+    fn the_scrollbar_drags_the_view(cx: &mut TestAppContext) {
+        use gpui::{Modifiers, MouseButton, point};
+        let (editor, cx) = open(cx, &"line\n".repeat(300));
+        cx.run_until_parked();
+        let (thumb, max, right) = editor.read_with(cx, |editor, _| {
+            let (_, thumb, max) = editor.scrollbar().expect("a long note has a scrollbar");
+            (thumb, max, editor.list.viewport_bounds().right())
+        });
+        let grab = point(right - px(6.), px(4.) + thumb / 2.);
+        cx.simulate_mouse_down(grab, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(grab + point(px(0.), px(5000.)), MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_up(grab + point(px(0.), px(5000.)), MouseButton::Left, Modifiers::none());
+        editor.read_with(cx, |editor, _| {
+            assert_eq!(editor.selection(), 0..0, "the drag didn't select text");
+            assert!((editor.scroll_offset() - max).abs() < px(1.), "dragged to the end");
+        });
     }
 
     #[gpui::test]
