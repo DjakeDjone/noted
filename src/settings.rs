@@ -1,7 +1,7 @@
 //! The settings page. Changes apply and save at once.
 
 use crate::{
-    caption,
+    caption, complete,
     theme::{self, THEMES},
 };
 use gpui::{prelude::*, *};
@@ -46,6 +46,21 @@ impl Settings {
             return;
         }
         let download = caption::download(cx);
+        self.watch(download, "captioning", cx);
+    }
+
+    /// Turning autocomplete on starts its model download, like captions.
+    fn toggle_autocomplete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        theme::set_autocomplete(!theme::autocomplete());
+        self.apply(theme::current_index(), theme::translucent(), theme::captions(), window, cx);
+        if !theme::autocomplete() || complete::downloaded() {
+            return;
+        }
+        let download = complete::download(cx);
+        self.watch(download, "autocomplete", cx);
+    }
+
+    fn watch(&mut self, download: caption::Download, model: &'static str, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             // Redraws the progress until the download ends.
             while download.peek().is_none() {
@@ -55,7 +70,7 @@ impl Settings {
                 }
             }
             if let Some(Err(error)) = download.peek() {
-                let message = format!("Can't download the captioning model: {error}");
+                let message = format!("Can't download the {model} model: {error}");
                 this.update(cx, |_, cx| cx.emit(SettingsEvent::Failed(message))).ok();
             }
         })
@@ -174,6 +189,19 @@ impl Render for Settings {
                             captions,
                         )
                         .on_click(cx.listener(|this, _, window, cx| this.toggle_captions(window, cx))),
+                    )
+                    .child(section("Writing"))
+                    .child(
+                        toggle(
+                            "autocomplete",
+                            "Suggest how lines go on",
+                            match complete::progress(cx) {
+                                Some(done) => format!("Downloading the model… {:.0}%", done * 100.),
+                                None => format!("Grey text after the caret, Tab accepts it. A {} model that runs offline", complete::SIZE),
+                            },
+                            theme::autocomplete(),
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| this.toggle_autocomplete(window, cx))),
                     ),
             )
     }

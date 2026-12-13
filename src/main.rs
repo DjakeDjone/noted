@@ -1,5 +1,6 @@
 mod caption;
 mod commands;
+mod complete;
 mod editor;
 mod find;
 mod fonts;

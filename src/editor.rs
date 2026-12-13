@@ -1,5 +1,5 @@
 use crate::{
-    caption,
+    caption, complete,
     fonts,
     markdown::{self, Block, Display, Doc, Line, Marker},
     theme,
@@ -46,7 +46,7 @@ pub const TEXT: &str = "Note || Field";
 
 actions!(
     editor,
-    [Backspace, Delete, DeleteWord, DeleteNextWord, Newline, Indent, Outdent, SelectAll, Cut, Copy, Paste, Undo, Redo, InsertLink, InsertImage, ToggleTask, DuplicateLines, DeleteLines]
+    [Backspace, Delete, DeleteWord, DeleteNextWord, Newline, Indent, Outdent, SelectAll, Cut, Copy, Paste, Undo, Redo, InsertLink, InsertImage, ToggleTask, DuplicateLines, DeleteLines, Dismiss]
 );
 
 #[derive(Clone, Copy, PartialEq)]
@@ -139,6 +139,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("shift-enter", Newline, Some(NOTE)),
         KeyBinding::new("tab", Indent, Some(NOTE)),
         KeyBinding::new("shift-tab", Outdent, Some(NOTE)),
+        KeyBinding::new("escape", Dismiss, Some(NOTE)),
     ]);
 }
 
@@ -242,6 +243,10 @@ pub struct Editor {
     /// The open note, and the undo steps of the others opened before.
     path: PathBuf,
     histories: HashMap<PathBuf, History>,
+    /// Grey text the model suggests after the caret, and where it goes. Tab accepts it.
+    suggestion: Option<(usize, String)>,
+    /// The pending suggestion; replacing it drops the old one.
+    suggesting: Task<()>,
 }
 
 /// One line of the document, laid out. Positions are relative to the top left of the line.
@@ -266,11 +271,13 @@ impl Shaped {
     }
 
     fn row_end(&self, row: usize) -> usize {
-        match self.rows.get(row + 1) {
+        let end = match self.rows.get(row + 1) {
             // The boundary itself belongs to the next row.
             Some(next) => self.text.text[..*next].char_indices().next_back().map_or(0, |(ix, _)| ix),
             None => self.text.text.len(),
-        }
+        };
+        // A suggestion laid out after the line isn't part of it.
+        end.min(self.display.text.len())
     }
 
     fn position(&self, index: usize) -> Point<Pixels> {
@@ -281,7 +288,7 @@ impl Shaped {
     fn index_in_row(&self, row: usize, x: Pixels) -> usize {
         let start = self.rows[row];
         let x = (x - self.origin.x).max(px(0.)) + self.x(start);
-        self.text.unwrapped_layout.closest_index_for_x(x).clamp(start, self.row_end(row))
+        self.text.unwrapped_layout.closest_index_for_x(x).clamp(start.min(self.row_end(row)), self.row_end(row))
     }
 
     fn row_at(&self, y: Pixels) -> usize {
@@ -341,6 +348,8 @@ impl Editor {
             directory: PathBuf::new(),
             path: PathBuf::new(),
             histories: HashMap::new(),
+            suggestion: None,
+            suggesting: Task::ready(()),
         }
     }
 
@@ -451,6 +460,10 @@ impl Editor {
 
     fn select(&mut self, anchor: usize, head: usize, cx: &mut Context<Self>) {
         (self.anchor, self.head) = (anchor, head);
+        // A moved caret or changed text outdates any suggestion.
+        self.suggestion = None;
+        self.suggesting = Task::ready(());
+        complete::cancel();
         if self.drag.is_none() {
             self.reveal = Some(self.selection());
         }
@@ -458,6 +471,37 @@ impl Editor {
         self.merge = false;
         self.restart_blink(cx);
         cx.notify();
+    }
+
+    /// Asks the model how the line goes on, after a 75 ms pause in typing, when the caret is at the end of a line.
+    fn suggest(&mut self, cx: &mut Context<Self>) {
+        let at = self.head;
+        let at_end = self.text[at..].starts_with('\n') || at == self.text.len();
+        if !theme::autocomplete() || self.field.is_some() || self.anchor != at || !at_end || self.marked.is_some()
+            || !complete::downloaded()
+        {
+            return;
+        }
+        // `select` drops this task, so when it gets to the end, the text and caret are still the same.
+        self.suggesting = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(75)).await;
+            let Ok(answer) = this.update(cx, |this, _| complete::suggest(&this.text[..at], &this.text[at..])) else { return };
+            if let Ok(Some(text)) = answer.await {
+                this.update(cx, |this, cx| {
+                    this.suggestion = Some((at, text));
+                    cx.notify();
+                })
+                .ok();
+            }
+        });
+    }
+
+    fn dismiss(&mut self, _: &Dismiss, _: &mut Window, cx: &mut Context<Self>) {
+        if self.suggestion.take().is_some() {
+            cx.notify();
+        } else {
+            cx.propagate();
+        }
     }
 
     /// Shows the caret, then blinks it while the editor has focus in the active window.
@@ -850,6 +894,7 @@ impl Editor {
             },
         }
         self.insert(&new, cx);
+        self.suggest(cx);
     }
 
     fn outdent_width(&self, line: &Line, at: usize) -> usize {
@@ -1030,6 +1075,10 @@ impl Editor {
     }
 
     fn indent(&mut self, _: &Indent, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some((at, text)) = self.suggestion.take() {
+            let end = at + text.len();
+            return self.step(at..at, &text, (end, end), cx);
+        }
         let selection = self.selection();
         let line = &self.doc.lines[self.doc.line_at(selection.start)];
         if line.marker.is_some() || selection.end > line.end {
@@ -1508,9 +1557,27 @@ impl Editor {
         let top = if ix == 0 && self.field.is_none() { TOP } else { px(above) };
         let x = QUOTE * line.quotes as f32 + INDENT * line.indent as f32 + inset;
         let width = (self.column(window) - x - inset).max(px(60.));
+        // The suggestion is laid out as part of the line, after its end, so it wraps with it.
+        let mut shown = display.text.clone();
+        let mut runs = runs;
+        if let Some((at, suggestion)) = &self.suggestion
+            && line.start <= *at
+            && *at <= line.end
+            && display.to_display(*at) == shown.len()
+        {
+            shown.push_str(suggestion);
+            runs.push(TextRun {
+                len: suggestion.len(),
+                font: runs.last().map_or_else(|| font(fonts::TEXT), |run| run.font.clone()),
+                color: theme::muted().into(),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            });
+        }
         let text = window
             .text_system()
-            .shape_text(display.text.clone().into(), px(font_size), &runs, Some(width), None)
+            .shape_text(shown.into(), px(font_size), &runs, Some(width), None)
             .ok()
             .and_then(|lines| lines.into_iter().next())
             .unwrap_or_default();
@@ -2078,8 +2145,18 @@ impl EntityInputHandler for Editor {
             let selection = if self.anchor > self.head { (inner.1, inner.0) } else { inner };
             return self.step(range, &wrapped, selection, cx);
         }
+        // Typing what the suggestion says shrinks it, without asking the model again.
+        let rest = self
+            .suggestion
+            .as_ref()
+            .filter(|(at, text)| range == (*at..*at) && !new.is_empty() && text.len() > new.len() && text.starts_with(new))
+            .map(|(at, text)| (at + new.len(), text[new.len()..].to_string()));
         let caret = range.start + new.len();
         self.edit(range, new, (caret, caret), cx);
+        match rest {
+            Some(rest) => self.suggestion = Some(rest),
+            None => self.suggest(cx),
+        }
     }
 
     fn replace_and_mark_text_in_range(
@@ -2173,6 +2250,7 @@ impl Render for Editor {
             .on_action(cx.listener(Self::delete_next_word))
             .on_action(cx.listener(Self::newline))
             .on_action(cx.listener(Self::indent))
+            .on_action(cx.listener(Self::dismiss))
             .on_action(cx.listener(Self::outdent))
             .on_action(cx.listener(Self::select_all))
             .on_action(cx.listener(Self::cut))
@@ -2297,6 +2375,51 @@ mod tests {
         assert_eq!(press(cx, "- a\n    - |b", &["backspace"]), "- a\n- |b");
         assert_eq!(press(cx, "- a\n- |b", &["backspace"]), "- a\n|b");
         assert_eq!(press(cx, "- a|\n- b", &["delete"]), "- a|b");
+    }
+
+    #[gpui::test]
+    fn suggestions_shrink_and_tab_accepts_them(cx: &mut TestAppContext) {
+        let (editor, cx) = open(cx, "Dear An");
+        editor.update(cx, |editor, cx| {
+            editor.select(7, 7, cx);
+            editor.suggestion = Some((7, "na, thanks".into()));
+        });
+        cx.simulate_input("n");
+        editor.read_with(cx, |editor, _| assert_eq!(editor.suggestion, Some((8, "a, thanks".into()))));
+        cx.simulate_keystrokes("tab");
+        editor.read_with(cx, |editor, _| assert_eq!((editor.text.as_str(), editor.head), ("Dear Anna, thanks", 17)));
+        cx.simulate_keystrokes("secondary-z");
+        editor.read_with(cx, |editor, _| assert_eq!(editor.text, "Dear Ann"));
+        // Typing something else, moving, or Esc drops it.
+        editor.update(cx, |editor, cx| {
+            editor.select(8, 8, cx);
+            editor.suggestion = Some((8, "a".into()));
+        });
+        cx.simulate_input("e");
+        editor.read_with(cx, |editor, _| assert_eq!(editor.suggestion, None));
+        editor.update(cx, |editor, _| editor.suggestion = Some((9, "!".into())));
+        cx.simulate_keystrokes("escape");
+        editor.read_with(cx, |editor, _| assert_eq!(editor.suggestion, None));
+        cx.simulate_keystrokes("tab");
+        editor.read_with(cx, |editor, _| assert_eq!(editor.text, "Dear Anne\t"));
+    }
+
+    #[gpui::test]
+    fn suggestions_are_laid_out_after_the_line(cx: &mut TestAppContext) {
+        let (editor, cx) = open(cx, "- **Milk**\n- Br");
+        editor.update_in(cx, |editor, window, cx| {
+            editor.select(15, 15, cx);
+            editor.suggestion = Some((15, "ead and butter ".repeat(20)));
+            let shaped = editor.shape(1, window);
+            assert!(shaped.text.text.ends_with("butter "));
+            assert!(shaped.rows.len() > 1, "a long suggestion wraps");
+            // Clicks and arrow keys stop at the end of the real text.
+            let last = shaped.rows.len() - 1;
+            assert_eq!(shaped.row_end(last), shaped.display.text.len());
+            assert_eq!(shaped.index_in_row(last, px(10_000.)), shaped.display.text.len());
+            // Only on its own line.
+            assert!(!editor.shape(0, window).text.text.contains("butter"));
+        });
     }
 
     #[gpui::test]

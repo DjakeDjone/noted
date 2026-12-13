@@ -6,7 +6,7 @@ use gpui::{App, Global, Task};
 use std::{
     ffi::{CStr, c_char, c_int, c_ulonglong},
     fs, io,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::Command,
     ptr,
     sync::{Mutex, PoisonError},
@@ -40,7 +40,7 @@ pub fn download(cx: &mut App) -> Download {
     {
         return task.clone();
     }
-    let task = cx.background_executor().spawn(async { fetch().map_err(|error| error.to_string()) }).shared();
+    let task = cx.background_executor().spawn(async { download_model().map_err(|error| error.to_string()) }).shared();
     cx.set_global(Downloading(task.clone()));
     task
 }
@@ -52,16 +52,20 @@ pub fn progress(cx: &App) -> Option<f32> {
     Some((bytes as f32 / BYTES as f32).min(1.))
 }
 
-// shortcut: downloads with the system's curl, not an HTTP library; add one if curl is missing somewhere.
-fn fetch() -> io::Result<()> {
+fn download_model() -> io::Result<()> {
     let folder = folder();
-    fs::create_dir_all(&folder)?;
     // The earlier models' files, BLIP-large's 270 MB among them.
     for old in ["blip-image-captioning-large-q4k.gguf", "tokenizer.json", "model.safetensors", "vocab.txt"] {
         fs::remove_file(folder.join(old)).ok();
     }
-    let part = folder.join(format!("{FILE}.part"));
-    let url = format!("https://huggingface.co/Cactus-Compute/mirage/resolve/{REVISION}/{FILE}");
+    fetch(&folder, FILE, &format!("https://huggingface.co/Cactus-Compute/mirage/resolve/{REVISION}/{FILE}"))
+}
+
+/// Downloads `url` to `folder/file`, resuming a partial download.
+// shortcut: downloads with the system's curl, not an HTTP library; add one if curl is missing somewhere.
+pub fn fetch(folder: &Path, file: &str, url: &str) -> io::Result<()> {
+    fs::create_dir_all(folder)?;
+    let part = folder.join(format!("{file}.part"));
     let output = Command::new("curl")
         .args(["--fail", "--silent", "--show-error", "--location", "--continue-at", "-", "--output"])
         .arg(&part)
@@ -72,7 +76,7 @@ fn fetch() -> io::Result<()> {
         return Err(io::Error::other(String::from_utf8_lossy(&output.stderr).trim().to_string()));
     }
     // Only a complete file gets its real name.
-    fs::rename(part, folder.join(FILE))
+    fs::rename(part, folder.join(file))
 }
 
 // The engine's C interface (cactus.h).

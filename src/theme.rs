@@ -1,4 +1,4 @@
-//! Colors, and the settings file that picks them (and also says whether to caption images).
+//! Colors, and the settings file that picks them (and also says whether to caption images and suggest text).
 
 use gpui::{Rgba, WindowBackgroundAppearance, rgba};
 use std::{
@@ -13,6 +13,7 @@ const GLASS: f32 = 0.8;
 static CURRENT: AtomicUsize = AtomicUsize::new(0);
 static TRANSLUCENT: AtomicBool = AtomicBool::new(false);
 static CAPTIONS: AtomicBool = AtomicBool::new(false);
+static AUTOCOMPLETE: AtomicBool = AtomicBool::new(false);
 
 /// `glass` colors are the window's background, which the desktop can show through.
 macro_rules! colors {
@@ -160,6 +161,15 @@ pub fn captions() -> bool {
     CAPTIONS.load(Relaxed)
 }
 
+/// Whether the editor suggests how a line goes on, with `complete`.
+pub fn autocomplete() -> bool {
+    AUTOCOMPLETE.load(Relaxed)
+}
+
+pub fn set_autocomplete(on: bool) {
+    AUTOCOMPLETE.store(on, Relaxed);
+}
+
 pub fn set(theme: usize, translucent: bool, captions: bool) {
     CURRENT.store(theme.min(THEMES.len() - 1), Relaxed);
     TRANSLUCENT.store(translucent, Relaxed);
@@ -177,31 +187,34 @@ fn path() -> PathBuf {
 
 /// Missing or unreadable settings leave the defaults.
 pub fn load() {
-    let (theme, translucent, captions) = parse(&fs::read_to_string(path()).unwrap_or_default());
+    let (theme, translucent, captions, autocomplete) = parse(&fs::read_to_string(path()).unwrap_or_default());
     set(theme, translucent, captions);
+    set_autocomplete(autocomplete);
 }
 
 pub fn save() -> io::Result<()> {
     let path = path();
     fs::create_dir_all(path.parent().unwrap_or(&path))?;
-    fs::write(path, format(current_index(), translucent(), captions()))
+    fs::write(path, format(current_index(), translucent(), captions(), autocomplete()))
 }
 
-fn format(theme: usize, translucent: bool, captions: bool) -> String {
-    format!("theme = {}\ntranslucent = {translucent}\ncaptions = {captions}\n", THEMES[theme].name)
+fn format(theme: usize, translucent: bool, captions: bool, autocomplete: bool) -> String {
+    let name = THEMES[theme].name;
+    format!("theme = {name}\ntranslucent = {translucent}\ncaptions = {captions}\nautocomplete = {autocomplete}\n")
 }
 
-fn parse(text: &str) -> (usize, bool, bool) {
-    let (mut theme, mut translucent, mut captions) = (0, false, false);
+fn parse(text: &str) -> (usize, bool, bool, bool) {
+    let (mut theme, mut translucent, mut captions, mut autocomplete) = (0, false, false, false);
     for (key, value) in text.lines().filter_map(|line| line.split_once('=')) {
         match (key.trim(), value.trim()) {
             ("theme", name) => theme = THEMES.iter().position(|theme| theme.name == name).unwrap_or(0),
             ("translucent", value) => translucent = value == "true",
             ("captions", value) => captions = value == "true",
+            ("autocomplete", value) => autocomplete = value == "true",
             _ => {}
         }
     }
-    (theme, translucent, captions)
+    (theme, translucent, captions, autocomplete)
 }
 
 #[cfg(test)]
@@ -210,8 +223,8 @@ mod tests {
 
     #[test]
     fn settings_survive_a_round_trip() {
-        assert_eq!(parse(&format(2, true, false)), (2, true, false));
-        assert_eq!(parse(&format(3, false, true)), (3, false, true));
-        assert_eq!(parse("theme = Gone\nnonsense\n"), (0, false, false));
+        assert_eq!(parse(&format(2, true, false, true)), (2, true, false, true));
+        assert_eq!(parse(&format(3, false, true, false)), (3, false, true, false));
+        assert_eq!(parse("theme = Gone\nnonsense\n"), (0, false, false, false));
     }
 }
