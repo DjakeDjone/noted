@@ -1,0 +1,10 @@
+[package]
+name = "linktest"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+llama-cpp-2 = "0.1.161"
+
+[profile.release]
+lto = "thin"

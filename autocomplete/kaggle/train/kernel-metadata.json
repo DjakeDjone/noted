@@ -1,0 +1,16 @@
+{
+  "id": "fri3dl/noted-autocomplete-train",
+  "title": "Noted Autocomplete Train",
+  "code_file": "train.py",
+  "language": "python",
+  "kernel_type": "script",
+  "is_private": true,
+  "enable_gpu": true,
+  "enable_tpu": false,
+  "enable_internet": true,
+  "dataset_sources": ["fri3dl/noted-autocomplete-rows-b"],
+  "kernel_sources": [],
+  "competition_sources": [],
+  "model_sources": [],
+  "machine_shape": "NvidiaTeslaT4"
+}

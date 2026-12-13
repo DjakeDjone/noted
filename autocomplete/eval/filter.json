@@ -1,0 +1,15 @@
+{
+ "features": [
+  "mean logprob",
+  "min logprob",
+  "first logprob",
+  "tokens"
+ ],
+ "weights": [
+  -0.433815,
+  1.260054,
+  0.329767,
+  -0.004605
+ ],
+ "bias": 0.70979
+}
