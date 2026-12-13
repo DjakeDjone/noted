@@ -1,7 +1,7 @@
 //! Every command with a shortcut. The same table binds the keys and fills the Ctrl+K menu.
 
 use crate::{
-    FindInNote, NewNote, NextNote, OpenPath, PreviousNote, Quit, ReplaceInNote, Save, SaveAs, ToggleSettings, ToggleSidebar,
+    FindInNote, NewNote, NextNote, OpenPath, PreviousNote, Quit, ReplaceInNote, Save, SaveAs, ToggleSettings, ToggleSidebar, ZoomIn, ZoomOut,
     editor::{self, DeleteLines, DuplicateLines, Format, InsertImage, InsertLink, Kind, MoveLines, Redo, SelectAll, ToggleTask, TurnInto, Undo},
     find, palette, settings,
 };
@@ -31,7 +31,7 @@ fn note(name: &'static str, keys: &'static str, action: impl Action) -> Command 
 }
 
 /// Keys are letters, plain digits or named keys. Symbols and shifted digits sit in different
-/// places on other keyboard layouts.
+/// places on other keyboard layouts, except + and - for zooming, which every layout has.
 pub fn all() -> Vec<Command> {
     vec![
         global("New note", "secondary-n", NewNote),
@@ -43,6 +43,8 @@ pub fn all() -> Vec<Command> {
         global("Toggle sidebar", "secondary-b", ToggleSidebar),
         global("Settings", "secondary-,", ToggleSettings),
         global("Find in note", "secondary-f", FindInNote),
+        global("Zoom in", "secondary-+", ZoomIn),
+        global("Zoom out", "secondary--", ZoomOut),
         global("Replace in note", if cfg!(target_os = "macos") { "secondary-alt-f" } else { "secondary-h" }, ReplaceInNote),
         note("Bold", "secondary-shift-b", Format("**")),
         note("Italic", "secondary-i", Format("*")),
@@ -79,11 +81,19 @@ pub fn bind_keys(cx: &mut App) {
     find::bind_keys(cx);
     settings::bind_keys(cx);
     cx.bind_keys(all().into_iter().map(|command| command.binding));
+    // + is Shift+= on US keyboards.
+    cx.bind_keys([KeyBinding::new("secondary-=", ZoomIn, None)]);
 }
 
 /// The keys of a shortcut as people write them: `secondary-shift-k` is Ctrl, Shift, K.
 pub fn labels(keys: &str) -> Vec<String> {
-    keys.split('-')
+    let (modifiers, key) = match keys.strip_suffix("--") {
+        Some(modifiers) => (modifiers, "-"),
+        None => keys.rsplit_once('-').unwrap_or(("", keys)),
+    };
+    modifiers
+        .split_terminator('-')
+        .chain([key])
         .map(|key| match key {
             "secondary" if cfg!(target_os = "macos") => "Cmd".into(),
             "secondary" => "Ctrl".into(),
@@ -105,6 +115,7 @@ mod tests {
         assert_eq!(keys.len(), count);
         if !cfg!(target_os = "macos") {
             assert_eq!(labels("secondary-shift-k"), ["Ctrl", "Shift", "K"]);
+            assert_eq!(labels("secondary--"), ["Ctrl", "-"]);
         }
     }
 }

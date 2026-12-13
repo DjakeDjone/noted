@@ -3,13 +3,13 @@
 use crate::{
     editor::{Editor, EditorEvent},
     palette::lowercase,
-    theme,
+    theme::{self, px},
 };
 use gpui::{prelude::*, *};
 use std::ops::Range;
 
-const WIDTH: Pixels = px(400.);
-const FIELD: Pixels = px(230.);
+const WIDTH: f32 = 400.;
+const FIELD: f32 = 230.;
 
 actions!(find, [Next, Previous, ReplaceNext, ReplaceAll, SwitchField, Close]);
 
@@ -145,7 +145,7 @@ impl Render for Find {
             (Some(ix), count) => format!("{} of {count}", ix + 1),
             _ => "No results".into(),
         };
-        let field = |editor: Entity<Editor>| div().w(FIELD).h(px(27.)).flex_none().child(editor);
+        let field = |editor: Entity<Editor>| div().w(px(FIELD)).h(px(27.)).flex_none().child(editor);
         let row = || div().flex().items_center().justify_between().gap(px(8.));
         div()
             .key_context("Find")
@@ -159,7 +159,7 @@ impl Render for Find {
             .absolute()
             .top(px(12.))
             .right(px(20.))
-            .w(WIDTH)
+            .w(px(WIDTH))
             .max_w_full()
             .px(px(12.))
             .py(px(6.))

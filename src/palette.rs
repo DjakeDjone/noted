@@ -6,13 +6,13 @@ use crate::{
     commands::{self, Command},
     editor::{Editor, EditorEvent},
     notes::{Entry, Note},
-    theme,
+    theme::{self, px},
 };
 use gpui::{prelude::*, *};
 use std::{ops::Range, path::PathBuf, time::Duration};
 
-const WIDTH: Pixels = px(580.);
-const ROW: Pixels = px(38.);
+const WIDTH: f32 = 580.;
+const ROW: f32 = 38.;
 const VISIBLE_ROWS: usize = 10;
 /// Text search stops here, so that a common word stays as quick as a rare one.
 const MAX_LINES: usize = 200;
@@ -77,7 +77,7 @@ pub struct Palette {
 impl Palette {
     pub fn new(notes: &[Entry], window: &mut Window, cx: &mut Context<Self>) -> Self {
         let input = cx.new(|cx| {
-            Editor::field(WIDTH - px(40.), "Search notes and shortcuts, or % for text", cx)
+            Editor::field(WIDTH - 40., "Search notes and shortcuts, or % for text", cx)
         });
         cx.subscribe(&input, |this, _, _: &EditorEvent, cx| this.search(cx)).detach();
         window.focus(&input.focus_handle(cx));
@@ -206,10 +206,10 @@ impl Palette {
             })
             .collect();
         let selected = ix == self.selected;
-        div().h(ROW).w_full().child(
+        div().h(px(ROW)).w_full().child(
             div()
                 .id(ix)
-                .h(ROW - px(2.))
+                .h(px(ROW - 2.))
                 .px(px(12.))
                 .flex()
                 .items_center()
@@ -239,7 +239,7 @@ impl Render for Palette {
         let rows = cx.processor(|this, range: Range<usize>, _, cx| {
             range.map(|ix| this.render_row(ix, cx)).collect::<Vec<_>>()
         });
-        let height = ROW * self.matches.len().min(VISIBLE_ROWS) as f32;
+        let height = px(ROW) * self.matches.len().min(VISIBLE_ROWS) as f32;
         div()
             .absolute()
             .size_full()
@@ -258,7 +258,7 @@ impl Render for Palette {
             .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| cx.emit(PaletteEvent::Dismiss)))
             .child(
                 div()
-                    .w(WIDTH)
+                    .w(px(WIDTH))
                     .max_w_full()
                     .flex()
                     .flex_col()

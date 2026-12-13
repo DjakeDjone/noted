@@ -1,10 +1,10 @@
-//! Colors, and the settings file that picks them (and also says whether to caption images and suggest text).
+//! Colors, the UI's zoom, and the settings file that keeps them (and also says whether to caption images).
 
-use gpui::{Rgba, WindowBackgroundAppearance, rgba};
+use gpui::{Pixels, Rgba, WindowBackgroundAppearance, rgba};
 use std::{
     fs, io,
     path::PathBuf,
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
+    sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::Relaxed},
 };
 
 /// How opaque the window's own background is when the desktop shows through.
@@ -14,6 +14,8 @@ static CURRENT: AtomicUsize = AtomicUsize::new(0);
 static TRANSLUCENT: AtomicBool = AtomicBool::new(false);
 static CAPTIONS: AtomicBool = AtomicBool::new(false);
 static AUTOCOMPLETE: AtomicBool = AtomicBool::new(false);
+/// The UI's zoom in percent.
+static ZOOM: AtomicU32 = AtomicU32::new(100);
 
 /// `glass` colors are the window's background, which the desktop can show through.
 macro_rules! colors {
@@ -170,6 +172,24 @@ pub fn set_autocomplete(on: bool) {
     AUTOCOMPLETE.store(on, Relaxed);
 }
 
+pub fn zoom() -> f32 {
+    ZOOM.load(Relaxed) as f32 / 100.
+}
+
+/// Zooms in or out a step, between 50% and 200%.
+pub fn step_zoom(steps: i32) {
+    set_zoom(ZOOM.load(Relaxed) as i32 + steps * 10);
+}
+
+fn set_zoom(percent: i32) {
+    ZOOM.store(percent.clamp(50, 200) as u32, Relaxed);
+}
+
+/// Every size in the UI goes through here, so it follows the zoom. Shadows `gpui::px`.
+pub fn px(value: f32) -> Pixels {
+    gpui::px(value * zoom())
+}
+
 pub fn set(theme: usize, translucent: bool, captions: bool) {
     CURRENT.store(theme.min(THEMES.len() - 1), Relaxed);
     TRANSLUCENT.store(translucent, Relaxed);
@@ -187,34 +207,36 @@ fn path() -> PathBuf {
 
 /// Missing or unreadable settings leave the defaults.
 pub fn load() {
-    let (theme, translucent, captions, autocomplete) = parse(&fs::read_to_string(path()).unwrap_or_default());
+    let (theme, translucent, captions, autocomplete, zoom) = parse(&fs::read_to_string(path()).unwrap_or_default());
     set(theme, translucent, captions);
     set_autocomplete(autocomplete);
+    set_zoom(zoom);
 }
 
 pub fn save() -> io::Result<()> {
     let path = path();
     fs::create_dir_all(path.parent().unwrap_or(&path))?;
-    fs::write(path, format(current_index(), translucent(), captions(), autocomplete()))
+    fs::write(path, format(current_index(), translucent(), captions(), autocomplete(), ZOOM.load(Relaxed) as i32))
 }
 
-fn format(theme: usize, translucent: bool, captions: bool, autocomplete: bool) -> String {
+fn format(theme: usize, translucent: bool, captions: bool, autocomplete: bool, zoom: i32) -> String {
     let name = THEMES[theme].name;
-    format!("theme = {name}\ntranslucent = {translucent}\ncaptions = {captions}\nautocomplete = {autocomplete}\n")
+    format!("theme = {name}\ntranslucent = {translucent}\ncaptions = {captions}\nautocomplete = {autocomplete}\nzoom = {zoom}\n")
 }
 
-fn parse(text: &str) -> (usize, bool, bool, bool) {
-    let (mut theme, mut translucent, mut captions, mut autocomplete) = (0, false, false, false);
+fn parse(text: &str) -> (usize, bool, bool, bool, i32) {
+    let (mut theme, mut translucent, mut captions, mut autocomplete, mut zoom) = (0, false, false, false, 100);
     for (key, value) in text.lines().filter_map(|line| line.split_once('=')) {
         match (key.trim(), value.trim()) {
             ("theme", name) => theme = THEMES.iter().position(|theme| theme.name == name).unwrap_or(0),
             ("translucent", value) => translucent = value == "true",
             ("captions", value) => captions = value == "true",
             ("autocomplete", value) => autocomplete = value == "true",
+            ("zoom", value) => zoom = value.parse().unwrap_or(100),
             _ => {}
         }
     }
-    (theme, translucent, captions, autocomplete)
+    (theme, translucent, captions, autocomplete, zoom)
 }
 
 #[cfg(test)]
@@ -223,8 +245,8 @@ mod tests {
 
     #[test]
     fn settings_survive_a_round_trip() {
-        assert_eq!(parse(&format(2, true, false, true)), (2, true, false, true));
-        assert_eq!(parse(&format(3, false, true, false)), (3, false, true, false));
-        assert_eq!(parse("theme = Gone\nnonsense\n"), (0, false, false, false));
+        assert_eq!(parse(&format(2, true, false, true, 120)), (2, true, false, true, 120));
+        assert_eq!(parse(&format(3, false, true, false, 100)), (3, false, true, false, 100));
+        assert_eq!(parse("theme = Gone\nnonsense\nzoom = big\n"), (0, false, false, false, 100));
     }
 }

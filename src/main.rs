@@ -17,13 +17,14 @@ use notes::{Entry, Note};
 use palette::{Palette, PaletteEvent};
 use settings::{Settings, SettingsEvent};
 use std::{env, path::PathBuf, time::Duration};
+use theme::px;
 
-const SIDEBAR: Pixels = px(232.);
+const SIDEBAR: f32 = 232.;
 const SAVE_DELAY: Duration = Duration::from_millis(500);
 
 actions!(
     noted,
-    [Quit, Save, SaveAs, NewNote, OpenPath, NextNote, PreviousNote, ToggleSidebar, TogglePalette, ToggleSettings, FindInNote, ReplaceInNote]
+    [Quit, Save, SaveAs, NewNote, OpenPath, NextNote, PreviousNote, ToggleSidebar, TogglePalette, ToggleSettings, FindInNote, ReplaceInNote, ZoomIn, ZoomOut]
 );
 
 struct Workspace {
@@ -336,9 +337,17 @@ impl Workspace {
 
     fn toggle_sidebar(&mut self, _: &ToggleSidebar, _: &mut Window, cx: &mut Context<Self>) {
         self.sidebar = !self.sidebar;
-        let inset = if self.sidebar { SIDEBAR } else { px(0.) };
+        let inset = if self.sidebar { SIDEBAR } else { 0. };
         self.editor.update(cx, |editor, cx| editor.set_inset(inset, cx));
         cx.notify();
+    }
+
+    fn zoom(&mut self, steps: i32, window: &mut Window) {
+        theme::step_zoom(steps);
+        if let Err(error) = theme::save() {
+            self.fail(format!("Can't save the settings: {error}"));
+        }
+        window.refresh();
     }
 
     fn toggle_palette(&mut self, _: &TogglePalette, window: &mut Window, cx: &mut Context<Self>) {
@@ -426,7 +435,7 @@ impl Workspace {
                 .collect::<Vec<_>>()
         });
         div()
-            .w(SIDEBAR)
+            .w(px(SIDEBAR))
             .h_full()
             .flex_none()
             .flex()
@@ -540,6 +549,8 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::toggle_settings))
             .on_action(cx.listener(|this, _: &FindInNote, window, cx| this.find(false, window, cx)))
             .on_action(cx.listener(|this, _: &ReplaceInNote, window, cx| this.find(true, window, cx)))
+            .on_action(cx.listener(|this, _: &ZoomIn, window, _| this.zoom(1, window)))
+            .on_action(cx.listener(|this, _: &ZoomOut, window, _| this.zoom(-1, window)))
             .relative()
             .when(self.sidebar, |this| this.child(self.render_sidebar(cx)))
             .child(

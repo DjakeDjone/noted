@@ -2,7 +2,7 @@
 
 use crate::{
     caption, complete,
-    theme::{self, THEMES},
+    theme::{self, THEMES, px},
 };
 use gpui::{prelude::*, *};
 

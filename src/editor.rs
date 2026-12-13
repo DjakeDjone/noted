@@ -2,7 +2,7 @@ use crate::{
     caption, complete,
     fonts,
     markdown::{self, Block, Display, Doc, Line, Marker},
-    theme,
+    theme::{self, px},
 };
 use gpui::{prelude::*, *};
 use std::{
@@ -15,21 +15,21 @@ use std::{
 };
 use unicode_segmentation::UnicodeSegmentation;
 
-const COLUMN: Pixels = px(720.);
-const GUTTER: Pixels = px(48.);
-const INDENT: Pixels = px(28.);
-const QUOTE: Pixels = px(20.);
-const CODE_INSET: Pixels = px(16.);
+const COLUMN: f32 = 720.;
+const GUTTER: f32 = 48.;
+const INDENT: f32 = 28.;
+const QUOTE: f32 = 20.;
+const CODE_INSET: f32 = 16.;
 const CODE_PADDING: f32 = 6.;
-const TOP: Pixels = px(32.);
-const BOTTOM: Pixels = px(220.);
+const TOP: f32 = 32.;
+const BOTTOM: f32 = 220.;
 // Keeps the caret clear of the floating status bar.
-const SCROLL_MARGIN: Pixels = px(36.);
+const SCROLL_MARGIN: f32 = 36.;
 const BLINK: Duration = Duration::from_millis(530);
 const FLASH: Duration = Duration::from_millis(900);
 const GLIDE: Duration = Duration::from_millis(150);
 /// One mouse wheel line, and how long a wheel step takes.
-const WHEEL_LINE: Pixels = px(20.);
+const WHEEL_LINE: f32 = 20.;
 const WHEEL_GLIDE: Duration = Duration::from_millis(120);
 /// How far back touchpad movement counts towards a fling's speed.
 const SWIPE_SAMPLE: Duration = Duration::from_millis(60);
@@ -38,7 +38,7 @@ const SWIPE_PAUSE: Duration = Duration::from_millis(40);
 /// Time for a fling to lose about two thirds of its speed.
 const FRICTION: f32 = 0.325;
 /// Space the scrollbar leaves at the bottom for the floating status bar.
-const SCROLLBAR_BOTTOM: Pixels = px(32.);
+const SCROLLBAR_BOTTOM: f32 = 32.;
 
 /// Key contexts: a note being edited, and any text field.
 pub const NOTE: &str = "Note";
@@ -222,8 +222,8 @@ pub struct Editor {
     remeasured: bool,
     /// A scrollbar drag: the mouse's y and the scroll offset when it began.
     thumb_drag: Option<(Pixels, Pixels)>,
-    /// The width the lines were last measured at.
-    width: Pixels,
+    /// The width and zoom the lines were last measured at.
+    width: (Pixels, f32),
     caret_bounds: Option<Bounds<Pixels>>,
     caret_on: bool,
     blink: Task<()>,
@@ -234,9 +234,9 @@ pub struct Editor {
     list: ListState,
     focus: FocusHandle,
     /// Horizontal space taken by whatever sits beside the editor.
-    inset: Pixels,
+    inset: f32,
     /// Width of a single-line field of plain text. `None` for a note.
-    field: Option<Pixels>,
+    field: Option<f32>,
     placeholder: &'static str,
     /// Directory that image paths are relative to.
     directory: PathBuf,
@@ -311,7 +311,7 @@ impl Shaped {
 }
 
 impl Editor {
-    pub fn new(inset: Pixels, cx: &mut Context<Self>) -> Self {
+    pub fn new(inset: f32, cx: &mut Context<Self>) -> Self {
         Self {
             text: String::new(),
             doc: markdown::parse(""),
@@ -333,7 +333,7 @@ impl Editor {
             swipe_end: Task::ready(()),
             remeasured: false,
             thumb_drag: None,
-            width: px(0.),
+            width: (px(0.), 1.),
             caret_bounds: None,
             caret_on: true,
             blink: Task::ready(()),
@@ -354,11 +354,11 @@ impl Editor {
     }
 
     /// A single-line field of plain text.
-    pub fn field(width: Pixels, placeholder: &'static str, cx: &mut Context<Self>) -> Self {
-        Self { field: Some(width), placeholder, ..Self::new(px(0.), cx) }
+    pub fn field(width: f32, placeholder: &'static str, cx: &mut Context<Self>) -> Self {
+        Self { field: Some(width), placeholder, ..Self::new(0., cx) }
     }
 
-    pub fn set_inset(&mut self, inset: Pixels, cx: &mut Context<Self>) {
+    pub fn set_inset(&mut self, inset: f32, cx: &mut Context<Self>) {
         self.inset = inset;
         cx.notify();
     }
@@ -1310,7 +1310,7 @@ impl Editor {
     fn set_width(&mut self, line: usize, image: usize, width: Pixels, cx: &mut Context<Self>) {
         let Some(image) = self.doc.lines.get(line).and_then(|line| line.images.get(image)) else { return };
         let range = image.width_range.clone();
-        let new = format!("|{}", f32::from(width).round());
+        let new = format!("|{}", (f32::from(width) / theme::zoom()).round());
         let shift = |offset: usize| if offset >= range.end { offset + new.len() - range.len() } else { offset };
         self.step(range.clone(), &new, (shift(self.anchor), shift(self.head)), cx);
         self.autoscroll = false;
@@ -1398,7 +1398,7 @@ impl Editor {
             if drag.image.is_some() {
                 let ix = self.doc.line_at(offset);
                 let next = self.doc.lines.get(ix + 1);
-                let padding = if next.is_none() && self.field.is_none() { BOTTOM } else { px(0.) };
+                let padding = if next.is_none() && self.field.is_none() { px(BOTTOM) } else { px(0.) };
                 let below = self.list.bounds_for_item(ix).is_some_and(|line| {
                     event.position.y > line.top() + (line.size.height - padding) / 2.
                 });
@@ -1461,9 +1461,9 @@ impl Editor {
 
     fn column(&self, window: &Window) -> Pixels {
         if let Some(width) = self.field {
-            return width;
+            return px(width);
         }
-        (window.viewport_size().width - self.inset - GUTTER * 2.).clamp(px(120.), COLUMN)
+        (window.viewport_size().width - px(self.inset) - px(GUTTER) * 2.).clamp(px(120.), px(COLUMN))
     }
 
     fn shape(&self, ix: usize, window: &mut Window) -> Shaped {
@@ -1551,11 +1551,11 @@ impl Editor {
         let inset = match line.block {
             // A field has no margin for the caret to stick out into.
             _ if self.field.is_some() => px(2.),
-            Block::Code { .. } => CODE_INSET,
+            Block::Code { .. } => px(CODE_INSET),
             _ => px(0.),
         };
-        let top = if ix == 0 && self.field.is_none() { TOP } else { px(above) };
-        let x = QUOTE * line.quotes as f32 + INDENT * line.indent as f32 + inset;
+        let top = if ix == 0 && self.field.is_none() { px(TOP) } else { px(above) };
+        let x = px(QUOTE) * line.quotes as f32 + px(INDENT) * line.indent as f32 + inset;
         let width = (self.column(window) - x - inset).max(px(60.));
         // The suggestion is laid out as part of the line, after its end, so it wraps with it.
         let mut shown = display.text.clone();
@@ -1606,7 +1606,7 @@ impl Editor {
         let shaped = self.shape(ix, window);
         let caret = shaped.position(shaped.display.to_display(self.head)).y;
         let viewport = self.list.viewport_bounds();
-        let margin = if self.field.is_some() { px(0.) } else { SCROLL_MARGIN };
+        let margin = if self.field.is_some() { px(0.) } else { px(SCROLL_MARGIN) };
         let bounds = self.list.bounds_for_item(ix);
         let top = self.list.logical_scroll_top();
         // Lines just inserted below aren't measured yet, so pixel offsets past them would be off: measure first.
@@ -1639,9 +1639,10 @@ impl Editor {
     }
 
     /// gpui forgets every line's height when the width changes and measures only the visible ones again,
-    /// so the rest would count as 0 px and scrolling would stop early: measure them all.
+    /// so the rest would count as 0 px and scrolling would stop early: measure them all. Zooming changes them too.
     fn remeasure(&mut self, width: Pixels) {
-        if std::mem::replace(&mut self.width, width) != width {
+        let measured = (width, theme::zoom());
+        if std::mem::replace(&mut self.width, measured) != measured {
             let top = self.list.logical_scroll_top();
             self.list.reset(self.doc.lines.len());
             self.list.scroll_to(top);
@@ -1679,7 +1680,7 @@ impl Editor {
             Coast::Fling { velocity, last } => {
                 let elapsed = last.elapsed().as_secs_f32();
                 *last = Instant::now();
-                let offset = current + px(*velocity * elapsed);
+                let offset = current + gpui::px(*velocity * elapsed);
                 *velocity *= (-elapsed / FRICTION).exp();
                 (offset, velocity.abs() < 20.)
             }
@@ -1703,7 +1704,7 @@ impl Editor {
                     Some(Coast::Glide { to, .. }) => to,
                     _ => from,
                 };
-                let to = (base - WHEEL_LINE * lines.y).clamp(px(0.), self.list.max_offset_for_scrollbar().height);
+                let to = (base - px(WHEEL_LINE) * lines.y).clamp(px(0.), self.list.max_offset_for_scrollbar().height);
                 self.start_coast(Coast::Glide { from, to, start: Instant::now(), duration: WHEEL_GLIDE });
             }
             ScrollDelta::Pixels(delta) => {
@@ -1748,7 +1749,7 @@ impl Editor {
     fn scrollbar(&self) -> Option<(Pixels, Pixels, Pixels)> {
         let max = self.list.max_offset_for_scrollbar().height;
         let viewport = self.list.viewport_bounds().size.height;
-        let track = viewport - SCROLLBAR_BOTTOM - px(4.);
+        let track = viewport - px(SCROLLBAR_BOTTOM) - px(4.);
         if self.field.is_some() || max <= px(0.) || track <= px(0.) {
             return None;
         }
@@ -1821,8 +1822,8 @@ impl Editor {
             let slot = div()
                 .absolute()
                 .top(shaped.origin.y)
-                .left(shaped.origin.x - INDENT)
-                .w(INDENT)
+                .left(shaped.origin.x - px(INDENT))
+                .w(px(INDENT))
                 .h(shaped.line_height)
                 .flex()
                 .items_center();
@@ -1879,12 +1880,12 @@ impl Editor {
                 };
                 let (width, height) = size.map_or((0., 0.), |(width, height)| (width as f32, height as f32));
                 let resizing = self.resize.as_ref().filter(|resize| (resize.line, resize.image) == (ix, n));
-                let chosen = resizing.map(|resize| f32::from(resize.width)).or(image.width);
+                let chosen = resizing.map(|resize| f32::from(resize.width)).or(image.width.map(|width| width * theme::zoom()));
                 let scale = match chosen {
                     Some(chosen) => chosen.min(f32::from(column)) / width,
-                    None => (f32::from(column) / width).min(440. / height).min(1.),
+                    None => (f32::from(column) / width).min(f32::from(px(440.)) / height).min(1.),
                 };
-                let shown = px(width * scale);
+                let shown = gpui::px(width * scale);
                 let range = image.range.clone();
                 let selected = self.selection() == range;
                 div().py(px(8.)).child(
@@ -1892,7 +1893,7 @@ impl Editor {
                         .group("image")
                         .relative()
                         .w(shown)
-                        .h(px(height * scale))
+                        .h(gpui::px(height * scale))
                         .cursor(CursorStyle::OpenHand)
                         .child(img(path).size_full().rounded(px(8.)))
                         .when(selected, |this| {
@@ -1960,14 +1961,14 @@ impl Editor {
                 for depth in 0..quotes {
                     let top = if ix == 0 { shaped.origin.y } else { px(0.) };
                     let bar = Bounds::new(
-                        point(QUOTE * depth as f32, top),
+                        point(px(QUOTE) * depth as f32, top),
                         size(px(3.), shaped.height - top),
                     );
                     window.paint_quad(fill(at(bar), theme::accent_line()));
                 }
                 match block {
                     Block::Code { first, last } => {
-                        let left = shaped.origin.x - CODE_INSET;
+                        let left = shaped.origin.x - px(CODE_INSET);
                         let top = shaped.origin.y - px(if first { CODE_PADDING } else { 0. });
                         let panel = Bounds::new(
                             point(left, top),
@@ -2039,7 +2040,7 @@ impl Editor {
             .w_full()
             .flex()
             .justify_center()
-            .when(ix + 1 == self.doc.lines.len() && self.field.is_none(), |this| this.pb(BOTTOM))
+            .when(ix + 1 == self.doc.lines.len() && self.field.is_none(), |this| this.pb(px(BOTTOM)))
             .child(
                 div()
                     .relative()
@@ -2329,7 +2330,7 @@ mod tests {
     fn open<'a>(cx: &'a mut TestAppContext, text: &str) -> (Entity<Editor>, &'a mut VisualTestContext) {
         cx.add_window_view(|window, cx| {
             bind_keys(cx);
-            let mut editor = Editor::new(px(0.), cx);
+            let mut editor = Editor::new(0., cx);
             editor.open(text.into(), PathBuf::new(), PathBuf::new(), cx);
             window.focus(&editor.focus);
             editor
