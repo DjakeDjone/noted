@@ -559,7 +559,12 @@ judging to agy.
   back and moves in 1,024-byte steps, so the cached state stays valid while typing. Filters: the acceptance filter
   (§7), blank suggestions, special tokens, and the duplicate-below filter (§3). *Measured:* 62 ms for a request on a
   short note without cache, 312 ms for the first one (model load). *Not yet:* triggering before closers (only at the
-  very end of a line), the overlap trim (needs text after the caret), and the space-healing fallback.
+  very end of a line) and the overlap trim (needs text after the caret).
+- **Space healing, added 13 Dec 2026.** The fine-tuned model still answers badly after a bare space: held-out cases
+  ending in one were shown 11 % of the time against 20 % mid-word, 28 % of those judged good against 36 %.
+  `complete.rs` now leaves the space out and restricts the first token to ones starting with a space, with its
+  log-probability taken among those. On the 700 such cases: shown 10.6 % → 15.9 %, exact among shown 12.2 % → 14.4 %,
+  characters saved per case 0.031 → 0.055 (no new judge calls; the filter is unchanged).
 
 ## 10. Timeline and budget
 
