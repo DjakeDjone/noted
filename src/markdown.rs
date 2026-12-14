@@ -5,6 +5,7 @@
 //! what ends up on screen, plus the mapping between screen and source offsets.
 
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, LinkType, Options, Parser, Tag, TagEnd};
+use crate::syntax::{self, Token};
 use std::ops::Range;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -15,6 +16,7 @@ pub struct Style {
     pub code: bool,
     pub link: bool,
     pub muted: bool,
+    pub syntax: Option<Token>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -286,11 +288,15 @@ impl Builder<'_> {
                 Event::Start(Tag::Heading { level, .. }) => self.heading(&range, level as u8),
                 Event::Start(Tag::CodeBlock(kind)) => {
                     in_code = true;
-                    self.code_block(&range, matches!(kind, CodeBlockKind::Fenced(_)));
+                    let lang = match &kind {
+                        CodeBlockKind::Fenced(info) => Some(info.split([' ', ',']).next().unwrap_or("")),
+                        CodeBlockKind::Indented => None,
+                    };
+                    self.code_block(&range, lang);
                 }
                 Event::Start(Tag::MetadataBlock(_)) => {
                     in_code = true;
-                    self.code_block(&range, true);
+                    self.code_block(&range, Some("yaml"));
                 }
                 Event::End(TagEnd::CodeBlock | TagEnd::MetadataBlock(_)) => in_code = false,
                 Event::Start(Tag::HtmlBlock) => self.style(&range, |style| style.muted = true),
@@ -471,7 +477,8 @@ impl Builder<'_> {
         }
     }
 
-    fn code_block(&mut self, range: &Range<usize>, fenced: bool) {
+    /// `lang` is the fenced block's language, `None` for an indented block.
+    fn code_block(&mut self, range: &Range<usize>, lang: Option<&str>) {
         let covered = self.covered(range);
         let (first, last) = (covered.start, covered.end - 1);
         self.code_columns
@@ -479,9 +486,7 @@ impl Builder<'_> {
         for ix in covered {
             self.doc.lines[ix].block = Block::Code { first: ix == first, last: ix == last };
         }
-        if !fenced {
-            return;
-        }
+        let Some(lang) = lang else { return };
         let reveal = range.start..self.doc.lines[last].end;
         let opening = &self.src[range.start..self.doc.lines[first].end];
         let fence = opening.chars().next().unwrap_or('`');
@@ -491,8 +496,17 @@ impl Builder<'_> {
         let closing = self.doc.lines[last].start..self.doc.lines[last].end;
         let text = self.src[closing.clone()].trim_end();
         let bar = text.len() - text.trim_end_matches(fence).len();
-        if last > first && bar >= 3 {
+        let closed = last > first && bar >= 3;
+        if closed {
             self.hide(closing.start + text.len() - bar..closing.end, reveal, "");
+        }
+        let src = self.src;
+        let mut in_comment = false;
+        for ix in first + 1..if closed { last } else { last + 1 } {
+            let line = self.doc.lines[ix].start..self.doc.lines[ix].end;
+            for (part, token) in syntax::highlight(&src[line.clone()], lang, &mut in_comment) {
+                self.style(&shift(&part, line.start as isize), |style| style.syntax = Some(token));
+            }
         }
     }
 
@@ -745,6 +759,7 @@ impl Line {
                         style.code |= other.code;
                         style.link |= other.link;
                         style.muted |= other.muted;
+                        style.syntax = style.syntax.or(other.syntax);
                     }
                 }
                 push(display.to_display(pair[1]) - display.to_display(pair[0]), style);
@@ -834,6 +849,18 @@ mod tests {
         assert_eq!(image("![](a.png)"), plain);
         assert_eq!(image("x ![a|300](b)").width, Some(300.));
         assert_eq!(image("x ![a|300](b)").width_range, 5..9);
+    }
+
+    #[test]
+    fn fenced_code_is_highlighted_up_to_the_closing_fence() {
+        let src = "```rust\nlet x = 1;\n```\n\n    let y";
+        let doc = parse(src);
+        let tokens = |ix: usize| {
+            let line = &doc.lines[ix];
+            line.runs(&line.display(src, None)).into_iter().filter_map(|(_, style)| style.syntax).collect::<Vec<_>>()
+        };
+        assert_eq!(tokens(1), [Token::Keyword, Token::Number]);
+        assert!(tokens(2).is_empty() && tokens(4).is_empty());
     }
 
     #[test]

@@ -2,6 +2,7 @@ use crate::{
     caption, complete,
     fonts,
     markdown::{self, Block, Display, Doc, Line, Marker},
+    syntax::Token,
     theme::{self, px},
 };
 use gpui::{prelude::*, *};
@@ -1533,6 +1534,12 @@ impl Editor {
                 }
                 let color = if style.muted || finished || line.block == Block::Heading(6) {
                     theme::muted()
+                } else if let Some(token) = style.syntax {
+                    match token {
+                        Token::Keyword => theme::accent(),
+                        Token::String | Token::Number => theme::code(),
+                        Token::Comment => theme::muted(),
+                    }
                 } else if style.link {
                     theme::accent()
                 } else if style.code {

@@ -8,6 +8,7 @@ mod markdown;
 mod notes;
 mod palette;
 mod settings;
+mod syntax;
 mod theme;
 
 use editor::{Editor, EditorEvent};
