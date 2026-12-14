@@ -4,6 +4,7 @@ use std::{
     ffi::OsStr,
     fs, io,
     path::{Component, Path, PathBuf},
+    sync::Arc,
 };
 
 /// A note as listed in the sidebar and the menu.
@@ -14,10 +15,11 @@ pub struct Entry {
     pub draft: bool,
 }
 
+#[derive(Clone)]
 pub struct Note {
     pub path: PathBuf,
     /// What we last read from or wrote to the file. `None` if it doesn't exist yet.
-    disk: Option<String>,
+    disk: Option<Arc<String>>,
 }
 
 impl Note {
@@ -38,12 +40,12 @@ impl Note {
     pub fn read(&mut self) -> io::Result<Option<String>> {
         let Some(disk) = read(&self.path)? else { return Ok(None) };
         let text = disk.replace("\r\n", "\n");
-        self.disk = Some(disk);
+        self.disk = Some(Arc::new(disk));
         Ok(Some(text))
     }
 
     pub fn is_dirty(&self, text: &str) -> bool {
-        match &self.disk {
+        match self.disk.as_deref() {
             Some(disk) if disk.contains('\r') => disk.replace("\r\n", "\n") != text,
             Some(disk) => disk != text,
             None => !text.is_empty(),
@@ -57,7 +59,7 @@ impl Note {
         let text = if windows { text.replace('\n', "\r\n") } else { text.to_string() };
         let mut conflict = None;
         match read(&self.path)? {
-            Some(theirs) if Some(&theirs) != self.disk.as_ref() && theirs != text => {
+            Some(theirs) if Some(&theirs) != self.disk.as_deref() && theirs != text => {
                 let path = (1..)
                     .map(|n| self.folder().join(format!("{} (conflict {n}).md", self.name())))
                     .find(|path| !path.exists())
@@ -84,13 +86,13 @@ impl Note {
             fs::remove_file(&copy).ok();
         }
         result?;
-        self.disk = Some(text);
+        self.disk = Some(Arc::new(text));
         Ok(conflict)
     }
 
     /// Deletes the file, unless another program changed it since we last saw it.
     pub fn discard(&mut self) -> io::Result<()> {
-        if self.disk.is_some() && read(&self.path)? == self.disk {
+        if self.disk.is_some() && read(&self.path)?.as_ref() == self.disk.as_deref() {
             fs::remove_file(&self.path)?;
         }
         self.disk = None;

@@ -68,7 +68,8 @@ pub struct Palette {
     input: Entity<Editor>,
     items: Vec<Item>,
     matches: Vec<Match>,
-    /// Note texts, read in the background when the menu opens.
+    /// Only a % search needs note contents.
+    reading: Option<Task<()>>,
     bodies: Option<Vec<Body>>,
     selected: usize,
     scroll: UniformListScrollHandle,
@@ -81,32 +82,45 @@ impl Palette {
         });
         cx.subscribe(&input, |this, _, _: &EditorEvent, cx| this.search(cx)).detach();
         window.focus(&input.focus_handle(cx));
-        let paths: Vec<PathBuf> = notes.iter().map(|note| note.path.clone()).collect();
-        cx.spawn(async move |this, cx| {
-            let bodies = cx.background_spawn(async move { read(paths) }).await;
-            this.update(cx, |this, cx| {
-                this.bodies = Some(bodies);
-                this.search(cx);
-            })
-        })
-        .detach();
-        let notes = notes.iter().cloned().map(Item::Note);
         let mut this = Self {
             input,
-            items: notes.chain(commands::all().into_iter().map(Item::Command)).collect(),
+            items: Vec::new(),
+            reading: None,
             matches: Vec::new(),
             bodies: None,
             selected: 0,
             scroll: UniformListScrollHandle::new(),
         };
-        this.search(cx);
+        this.set_notes(notes, cx);
         this
+    }
+
+    pub fn set_notes(&mut self, notes: &[Entry], cx: &mut Context<Self>) {
+        self.reading = None;
+        self.bodies = None;
+        self.items = notes.iter().cloned().map(Item::Note).chain(commands::all().into_iter().map(Item::Command)).collect();
+        self.search(cx);
     }
 
     fn search(&mut self, cx: &mut Context<Self>) {
         let query = self.input.read(cx).text();
         if let Some(words) = query.strip_prefix('%') {
             self.matches = find_lines(self.bodies.as_deref().unwrap_or_default(), words);
+            if self.bodies.is_none() && self.reading.is_none() {
+                let paths = self.items.iter().filter_map(|item| match item {
+                    Item::Note(entry) => Some(entry.path.clone()),
+                    Item::Command(_) => None,
+                }).collect();
+                self.reading = Some(cx.spawn(async move |this, cx| {
+                    let bodies = cx.background_spawn(async move { read(paths) }).await;
+                    this.update(cx, |this, cx| {
+                        this.bodies = Some(bodies);
+                        if this.input.read(cx).text().starts_with('%') {
+                            this.search(cx);
+                        }
+                    }).ok();
+                }));
+            }
             return self.select(0, cx);
         }
         self.matches = self

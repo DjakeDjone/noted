@@ -18,10 +18,11 @@ use llama_cpp_2::{
 };
 use std::{
     fs,
+    io::Write,
     num::NonZeroU32,
     path::PathBuf,
     sync::{
-        OnceLock,
+        Mutex, OnceLock,
         atomic::{AtomicU64, Ordering::Relaxed},
         mpsc,
     },
@@ -149,13 +150,108 @@ fn keep(text: &str, line: &str, below: &[String]) -> Option<String> {
 /// The acceptance filter (PLAN.md §7): a logistic regression on the generated tokens' log-probabilities, fitted by
 /// autocomplete/eval/filter.py on 492 judged held-out suggestions of the Stage B model. At the default 0.2 it shows a
 /// quarter of them, 51 % good (from 17 %), and keeps four fifths of the good ones; the threshold is a setting.
-fn confident(logprobs: &[f32], threshold: f32) -> bool {
-    let Some(&first) = logprobs.first() else { return false };
-    let n = logprobs.len() as f32;
-    let mean = logprobs.iter().sum::<f32>() / n;
+/// Bias, then the weights of `features`.
+const SHIPPED: [f64; 5] = [1.465087, -0.060208, 1.453136, 0.343088, -0.027941];
+/// The weights in use: `SHIPPED` refit to this computer's Tab and Esc presses when the model loads.
+static WEIGHTS: OnceLock<[f64; 5]> = OnceLock::new();
+/// The suggestion shown last, until it is taken or dropped (`outcome`).
+static SHOWN: Mutex<Option<Shown>> = Mutex::new(None);
+
+struct Shown {
+    /// What the model read, and what it suggested.
+    before: String,
+    suggestion: String,
+    features: [f64; 4],
+}
+/// How strongly the refit stays at `SHIPPED`: about as much as a hundred presses. Per weight, times the square of
+/// its feature's spread, since token counts vary about twelve times as much as log-probabilities.
+const PRIOR: [f64; 5] = [20., 20., 20., 20., 20. * 144.];
+
+/// Mean, lowest and first log-probability, and how many tokens.
+fn features(logprobs: &[f32]) -> Option<[f64; 4]> {
+    let &first = logprobs.first()?;
+    let n = logprobs.len() as f64;
+    let mean = logprobs.iter().map(|&lp| lp as f64).sum::<f64>() / n;
     let min = logprobs.iter().copied().fold(0., f32::min);
-    let z = 1.465087 - 0.060208 * mean + 1.453136 * min + 0.343088 * first - 0.027941 * n;
-    1. / (1. + (-z).exp()) >= threshold
+    Some([mean, min as f64, first as f64, n])
+}
+
+fn probability(weights: &[f64; 5], features: &[f64; 4]) -> f64 {
+    let z = weights[0] + weights[1..].iter().zip(features).map(|(w, x)| w * x).sum::<f64>();
+    1. / (1. + (-z).exp())
+}
+
+/// The suggestion's features if it is likely enough to be taken.
+fn confident(logprobs: &[f32], threshold: f32) -> Option<[f64; 4]> {
+    let features = features(logprobs)?;
+    let weights = if crate::theme::learn() { WEIGHTS.get().unwrap_or(&SHIPPED) } else { &SHIPPED };
+    (probability(weights, &features) >= threshold as f64).then_some(features)
+}
+
+fn feedback_file() -> PathBuf {
+    folder().join("feedback.jsonl")
+}
+
+/// Records whether the suggestion shown last was taken (Tab, Ctrl+Right, typed out) or dropped, once, with the text
+/// the model read, while learning is on: the filter refits to it, and it can train a later model.
+pub fn outcome(taken: bool) {
+    let Some(shown) = SHOWN.lock().ok().and_then(|mut shown| shown.take()) else { return };
+    if !crate::theme::learn() {
+        return;
+    }
+    let line = serde_json::json!({
+        "taken": taken, "features": shown.features, "before": shown.before, "suggestion": shown.suggestion,
+    });
+    let file = fs::OpenOptions::new().create(true).append(true).open(feedback_file());
+    file.and_then(|mut file| writeln!(file, "{line}")).ok();
+}
+
+fn read_feedback() -> Vec<(bool, [f64; 4])> {
+    fs::read_to_string(feedback_file()).unwrap_or_default().lines().filter_map(press).collect()
+}
+
+/// Whether a suggestion was taken, and its features, from a line of the feedback file.
+fn press(line: &str) -> Option<(bool, [f64; 4])> {
+    let value: serde_json::Value = serde_json::from_str(line).ok()?;
+    Some((value["taken"].as_bool()?, serde_json::from_value(value["features"].clone()).ok()?))
+}
+
+/// Newton's method on the log loss of `presses`, pulled towards `SHIPPED`, so a few presses barely move it.
+fn refit(presses: &[(bool, [f64; 4])]) -> [f64; 5] {
+    let mut weights = SHIPPED;
+    for _ in 0..20 {
+        // Gradient in the last column, beside the Hessian.
+        let mut system = [[0.; 6]; 5];
+        for i in 0..5 {
+            system[i][i] = PRIOR[i];
+            system[i][5] = PRIOR[i] * (weights[i] - SHIPPED[i]);
+        }
+        for (taken, features) in presses {
+            let x = [1., features[0], features[1], features[2], features[3]];
+            let p = probability(&weights, features);
+            for i in 0..5 {
+                system[i][5] += (p - f64::from(u8::from(*taken))) * x[i];
+                for j in 0..5 {
+                    system[i][j] += p * (1. - p) * x[i] * x[j];
+                }
+            }
+        }
+        // Gaussian elimination; the matrix is positive definite, so no pivoting.
+        for i in 0..5 {
+            for k in i + 1..5 {
+                let factor = system[k][i] / system[i][i];
+                for j in i..6 {
+                    system[k][j] -= factor * system[i][j];
+                }
+            }
+        }
+        for i in (0..5).rev() {
+            let step = (system[i][5] - (i + 1..5).map(|j| system[i][j] * system[j][5]).sum::<f64>()) / system[i][i];
+            system[i][5] = step;
+            weights[i] -= step;
+        }
+    }
+    weights
 }
 
 fn run(inbox: mpsc::Receiver<Job>) {
@@ -176,6 +272,7 @@ fn run(inbox: mpsc::Receiver<Job>) {
         Ok(ctx) => ctx,
         Err(error) => return eprintln!("can't start the autocomplete model: {error}"),
     };
+    WEIGHTS.set(refit(&read_feedback())).ok();
     let vocab = model.vocab();
     let spaced = (0..vocab.n_tokens()).map(|token| vocab.token_to_piece(LlamaToken(token), false, None).first() == Some(&b' '));
     let spaced = spaced.collect();
@@ -184,8 +281,15 @@ fn run(inbox: mpsc::Receiver<Job>) {
         while let Ok(newer) = inbox.try_recv() {
             job = newer;
         }
-        let shown = engine.complete(&job).and_then(|text| keep(&text, &job.line, &job.below));
-        job.reply.send(shown).ok();
+        let shown = engine.complete(&job).and_then(|(text, features)| Some((keep(&text, &job.line, &job.below)?, features)));
+        if let Ok(mut last) = SHOWN.lock() {
+            *last = shown.as_ref().map(|(text, features)| Shown {
+                before: format!("{}{}", job.stable, job.partial),
+                suggestion: text.clone(),
+                features: *features,
+            });
+        }
+        job.reply.send(shown.map(|(text, _)| text)).ok();
     }
 }
 
@@ -202,7 +306,7 @@ struct Engine<'a> {
 impl Engine<'_> {
     /// Greedy decoding up to the end of the line. Seq 0 holds the stable part (PLAN.md §9): each request copies it
     /// to seq 1 and decodes only what is new there, the partial word and a few tokens, about 50 ms.
-    fn complete(&mut self, job: &Job) -> Option<String> {
+    fn complete(&mut self, job: &Job) -> Option<(String, [f64; 4])> {
         let vocab = self.model.vocab();
         let stable = vocab.tokenize(job.stable.as_bytes(), true, false);
         // After a space the model would read a lone space token, rare in training since words carry their space
@@ -269,13 +373,11 @@ impl Engine<'_> {
             ix = self.feed(&[token], 1, pos)?;
             pos += 1;
         }
-        if !confident(&logprobs, crate::theme::threshold()) {
-            return None;
-        }
+        let features = confident(&logprobs, crate::theme::threshold())?;
         // A character cut off by the token limit.
         let valid = std::str::from_utf8(&bytes).map_or_else(|error| error.valid_up_to(), str::len);
         // The typed space isn't suggested again.
-        Some(String::from_utf8_lossy(&bytes[usize::from(heal).min(valid)..valid]).into_owned())
+        Some((String::from_utf8_lossy(&bytes[usize::from(heal).min(valid)..valid]).into_owned(), features))
     }
 
     /// Decodes `tokens` into `seq` from `pos`; returns the batch index of the last token's logits.
@@ -312,12 +414,34 @@ mod tests {
 
     #[test]
     fn shows_only_confident_suggestions() {
-        assert!(confident(&[-0.01, -0.2, -0.05], 0.2));
-        assert!(!confident(&[-0.01, -3.5, -0.05], 0.2));
-        // About 0.16: shown when suggesting often, not by default.
-        assert!(confident(&[-1.0, -2.0, -0.5], 0.1));
-        assert!(!confident(&[-1.0, -2.0, -0.5], 0.2));
-        assert!(!confident(&[], 0.1));
+        assert!(confident(&[-0.01, -0.2, -0.05], 0.2).is_some());
+        assert!(confident(&[-0.01, -3.5, -0.05], 0.2).is_none());
+        // About 0.14: shown when suggesting often, not by default.
+        assert!(confident(&[-1.0, -2.0, -0.5], 0.1).is_some());
+        assert!(confident(&[-1.0, -2.0, -0.5], 0.2).is_none());
+        assert!(confident(&[], 0.1).is_none());
+    }
+
+    #[test]
+    fn reads_presses_back() {
+        let line = serde_json::json!({"taken": true, "features": [-0.5, -1.0, -0.2, 4.0], "before": "a\tb", "suggestion": " c"});
+        assert_eq!(press(&line.to_string()), Some((true, [-0.5, -1.0, -0.2, 4.0])));
+        assert_eq!(press("1\t-0.5\t-1\t-0.2\t4"), None);
+    }
+
+    #[test]
+    fn refits_to_presses_but_not_to_a_few() {
+        assert_eq!(refit(&[]), SHIPPED);
+        // Someone who never takes long suggestions.
+        let presses = |count| {
+            (0..count).map(|ix| (ix % 2 == 0, [-0.3, -1.0, -0.2, if ix % 2 == 0 { 3. } else { 15. }])).collect::<Vec<_>>()
+        };
+        let p = |weights, n| probability(&weights, &[-0.3, -1.0, -0.2, n]);
+        let few = refit(&presses(4));
+        assert!((p(few, 15.) - p(SHIPPED, 15.)).abs() < 0.1, "{few:?}");
+        let many = refit(&presses(400));
+        // Shipped: 0.39 and 0.47.
+        assert!(p(many, 15.) < 0.25 && p(many, 3.) > 0.65, "{many:?} {} {}", p(many, 15.), p(many, 3.));
     }
 
     #[test]

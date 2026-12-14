@@ -1,3 +1,5 @@
+mod viewport;
+
 use crate::{
     caption, complete,
     diagram::{self, Diagram, Drawn, Shake},
@@ -13,6 +15,7 @@ use std::{
     io::Write,
     ops::Range,
     path::PathBuf,
+    rc::Rc,
     sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -24,6 +27,7 @@ const INDENT: f32 = 28.;
 const QUOTE: f32 = 20.;
 const CODE_INSET: f32 = 16.;
 const CODE_PADDING: f32 = 6.;
+const RUN_WIDTH: f32 = 48.;
 const TOP: f32 = 32.;
 const BOTTOM: f32 = 220.;
 // Keeps the caret clear of the floating status bar.
@@ -182,7 +186,7 @@ struct Drag {
 /// Scrolling that carries on by itself, in pixels from the top.
 enum Coast {
     /// Eases from one offset to another: a jump to the caret, or a mouse wheel step.
-    Glide { from: Pixels, to: Pixels, start: Instant, duration: Duration },
+    Glide { from: Pixels, to: Pixels, start: Instant, duration: Duration, follow_caret: bool },
     /// Keeps a touchpad swipe going after the fingers lift, slowing down. Speed in pixels per second.
     Fling { velocity: f32, last: Instant },
 }
@@ -204,6 +208,17 @@ struct Resize {
     /// Where the mouse would be with the image zero pixels wide.
     from: Pixels,
     width: Pixels,
+}
+
+struct ScriptRun {
+    block: Range<usize>,
+    state: ScriptState,
+    scroll: ScrollHandle,
+}
+
+enum ScriptState {
+    Running { _task: Task<()> },
+    Finished { status: String, output: SharedString, failed: bool },
 }
 
 pub struct Editor {
@@ -228,6 +243,7 @@ pub struct Editor {
     /// The springs of each flowchart, by the line it's drawn under.
     shakes: HashMap<usize, Shake>,
     shaking: Option<Shaking>,
+    script_run: Option<ScriptRun>,
     over_link: bool,
     autoscroll: bool,
     coast: Option<Coast>,
@@ -235,9 +251,8 @@ pub struct Editor {
     coast_at: Pixels,
     /// Recent touchpad movements, to fling at their speed once they stop.
     swipe: Vec<(Instant, Pixels)>,
-    swipe_end: Task<()>,
-    /// Lines were measured again for the pending autoscroll.
-    remeasured: bool,
+    swipe_end: Option<Task<()>>,
+    swipe_deadline: Instant,
     /// A scrollbar drag: the mouse's y and the scroll offset when it began.
     thumb_drag: Option<(Pixels, Pixels)>,
     /// The width and zoom the lines were last measured at.
@@ -249,7 +264,7 @@ pub struct Editor {
     active: bool,
     /// Text that briefly lights up after a jump or a drop, and when that started.
     flash: Option<(Range<usize>, Instant)>,
-    list: ListState,
+    list: viewport::Viewport,
     focus: FocusHandle,
     /// Horizontal space taken by whatever sits beside the editor.
     inset: f32,
@@ -346,13 +361,14 @@ impl Editor {
             diagrams: HashMap::new(),
             shakes: HashMap::new(),
             shaking: None,
+            script_run: None,
             over_link: false,
             autoscroll: false,
             coast: None,
             coast_at: px(0.),
             swipe: Vec::new(),
-            swipe_end: Task::ready(()),
-            remeasured: false,
+            swipe_end: None,
+            swipe_deadline: Instant::now(),
             thumb_drag: None,
             width: (px(0.), 1.),
             caret_bounds: None,
@@ -360,8 +376,7 @@ impl Editor {
             blink: Task::ready(()),
             active: false,
             flash: None,
-            // Lines not laid out yet would count as 0 px tall, so scrolling would stop early and then jump.
-            list: ListState::new(1, ListAlignment::Top, px(400.)).measure_all(),
+            list: viewport::Viewport::new(),
             focus: cx.focus_handle(),
             inset,
             field: None,
@@ -408,27 +423,42 @@ impl Editor {
             let (undo, redo) = (std::mem::take(&mut self.undo), std::mem::take(&mut self.redo));
             self.histories.insert(left, History { text: std::mem::take(&mut self.text), undo, redo });
         }
-        let history = self.histories.remove(&self.path);
-        let base = history.as_ref().map_or(&text, |history| &history.text).clone();
+        let (base, changed) = match self.histories.remove(&self.path) {
+            Some(history) => {
+                (self.undo, self.redo) = (history.undo, history.redo);
+                let changed = (history.text != text).then_some(text);
+                (history.text, changed)
+            }
+            None => {
+                self.undo.clear();
+                self.redo.clear();
+                (text, None)
+            }
+        };
         fonts::ensure(&base, cx);
         self.doc = self.parse(&base);
         self.text = base;
         self.directory = directory;
-        self.list.reset(self.doc.lines.len());
+        self.list = viewport::Viewport::new();
         (self.anchor, self.head) = (self.doc.lines[0].content, self.doc.lines[0].content);
         self.reveal = None;
+        self.estimate_heights();
         self.marked = None;
         self.goal_x = None;
         self.drag = None;
         self.resize = None;
         (self.shaking, self.shakes, self.diagrams) = (None, HashMap::new(), HashMap::new());
+        self.script_run = None;
+        self.stop_swipe();
+        self.thumb_drag = None;
+        self.suggestion = None;
+        self.suggesting = Task::ready(());
         self.autoscroll = false;
         self.coast = None;
         self.flash = None;
         self.restart_blink(cx);
-        (self.undo, self.redo) = history.map_or_else(Default::default, |history| (history.undo, history.redo));
         self.merge = false;
-        if self.text != text {
+        if let Some(text) = changed {
             self.reload(text, cx);
         }
         cx.notify();
@@ -483,7 +513,9 @@ impl Editor {
     fn select(&mut self, anchor: usize, head: usize, cx: &mut Context<Self>) {
         (self.anchor, self.head) = (anchor, head);
         // A moved caret or changed text outdates any suggestion.
-        self.suggestion = None;
+        if self.suggestion.take().is_some() {
+            complete::outcome(false);
+        }
         self.suggesting = Task::ready(());
         complete::cancel();
         if self.drag.is_none() {
@@ -520,6 +552,7 @@ impl Editor {
 
     fn dismiss(&mut self, _: &Dismiss, _: &mut Window, cx: &mut Context<Self>) {
         if self.suggestion.take().is_some() {
+            complete::outcome(false);
             cx.notify();
         } else {
             cx.propagate();
@@ -549,6 +582,7 @@ impl Editor {
             && !action.select
             && let Some((at, text)) = self.suggestion.take()
         {
+            complete::outcome(true);
             let mut words = text.char_indices().skip_while(|(_, char)| char.is_whitespace());
             let end = words.find(|(_, char)| char.is_whitespace()).map_or(text.len(), |(ix, _)| ix);
             self.edit(at..at, &text[..end], (at + end, at + end), cx);
@@ -599,7 +633,7 @@ impl Editor {
 
     /// How far a page moves: the view's height, less a line to keep in sight.
     fn page(&self) -> Pixels {
-        self.list.viewport_bounds().size.height - px(27.)
+        self.list.bounds.size.height - px(27.)
     }
 
     /// The start of the next paragraph, or of this one or the one before.
@@ -757,6 +791,7 @@ impl Editor {
         selection: (usize, usize),
         cx: &mut Context<Self>,
     ) {
+        self.list.shaped.clear();
         fonts::ensure(new, cx);
         let first = self.doc.line_at(range.start);
         let last = self.doc.line_at(range.end);
@@ -766,9 +801,27 @@ impl Editor {
             Some(_) => self.doc = markdown::plain(&self.text),
             None => markdown::update(&mut self.doc, &self.text, range.start..range.start + new.len(), &removed),
         }
+        if let Some(mut run) = self.script_run.take() {
+            let overlaps = range.start < run.block.end && range.end > run.block.start;
+            if range.end <= run.block.start {
+                let delta = new.len() as isize - range.len() as isize;
+                run.block = run.block.start.wrapping_add_signed(delta)..run.block.end.wrapping_add_signed(delta);
+            }
+            // An edit elsewhere can also change which lines Markdown sees as the block.
+            if !overlaps && self.script_block(self.doc.line_at(run.block.start)).as_ref() == Some(&run.block) {
+                self.script_run = Some(run);
+            }
+        }
         let added = new.matches('\n').count();
         if last > first || added > 0 {
-            self.list.splice(first + 1..last + 1, added);
+            self.list.splice(first + 1, last + 1, added);
+            // Keep each cached diagram and its springs with its closing fence.
+            let moved = |ix: usize| {
+                let to = if ix < first { ix } else if ix >= last { ix - (last - first) + added } else { return None };
+                self.doc.lines.get(to)?.diagram.as_ref().map(|_| to)
+            };
+            self.diagrams = self.diagrams.drain().filter_map(|(ix, drawn)| Some((moved(ix)?, drawn))).collect();
+            self.shakes = self.shakes.drain().filter_map(|(ix, shake)| Some((moved(ix)?, shake))).collect();
         }
         self.goal_x = None;
         self.flash = None;
@@ -1111,6 +1164,7 @@ impl Editor {
 
     fn indent(&mut self, _: &Indent, _: &mut Window, cx: &mut Context<Self>) {
         if let Some((at, text)) = self.suggestion.take() {
+            complete::outcome(true);
             let end = at + text.len();
             return self.step(at..at, &text, (end, end), cx);
         }
@@ -1355,8 +1409,8 @@ impl Editor {
 
     /// The source offset nearest to a point, and whether the point is on the text itself.
     fn offset_at(&self, position: Point<Pixels>, window: &mut Window) -> (usize, bool) {
-        let viewport = self.list.viewport_bounds();
-        let first = self.list.logical_scroll_top().item_ix;
+        let viewport = self.list.bounds;
+        let first = self.list.first();
         let mut found = None;
         for ix in first..self.doc.lines.len() {
             let Some(bounds) = self.list.bounds_for_item(ix) else { break };
@@ -1390,6 +1444,7 @@ impl Editor {
     }
 
     fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.stop_swipe();
         self.coast = None;
         window.focus(&self.focus);
         let (offset, on_text) = self.offset_at(event.position, window);
@@ -1486,7 +1541,6 @@ impl Editor {
             return cx.notify();
         }
         if self.thumb_drag.take().is_some() {
-            self.list.scrollbar_drag_ended();
             return cx.notify();
         }
         if let Some(resize) = self.resize.take() {
@@ -1525,10 +1579,8 @@ impl Editor {
         (window.viewport_size().width - px(self.inset) - px(GUTTER) * 2.).clamp(px(120.), px(COLUMN))
     }
 
-    fn shape(&self, ix: usize, window: &mut Window) -> Shaped {
+    fn metrics(&self, ix: usize, empty: bool) -> (f32, f32, f32, f32) {
         let line = &self.doc.lines[ix];
-        let display = line.display(&self.text, self.reveal.as_ref());
-        let empty = display.text.is_empty();
         let (font_size, mut line_height, above, below) = match line.block {
             Block::Heading(1) => (30., 40., 18., 8.),
             Block::Heading(2) => (24., 33., 18., 6.),
@@ -1547,6 +1599,14 @@ impl Editor {
         } else if empty && line.start == line.end && line.block == Block::Text && self.field.is_none() {
             line_height = 20.; // blank lines separate paragraphs
         }
+        (font_size, line_height, above, below)
+    }
+
+    fn shape(&self, ix: usize, window: &mut Window) -> Shaped {
+        let line = &self.doc.lines[ix];
+        let display = line.display(&self.text, self.reveal.as_ref());
+        let empty = display.text.is_empty();
+        let (font_size, line_height, above, below) = self.metrics(ix, empty);
         let finished = matches!(line.marker, Some((Marker::Task(true), _)));
         let mono = matches!(line.block, Block::Code { .. } | Block::Table { .. });
         let heading = matches!(line.block, Block::Heading(_));
@@ -1621,7 +1681,8 @@ impl Editor {
         };
         let top = if ix == 0 && self.field.is_none() { px(TOP) } else { px(above) };
         let x = px(QUOTE) * line.quotes as f32 + px(INDENT) * line.indent as f32 + inset;
-        let width = (self.column(window) - x - inset).max(px(60.));
+        let width = self.column(window) - x - inset;
+        let width = if line.script.is_some() { (width - px(RUN_WIDTH)).max(px(16.)) } else { width.max(px(60.)) };
         // The suggestion is laid out as part of the line, after its end, so it wraps with it.
         let mut shown = display.text.clone();
         let mut runs = runs;
@@ -1668,59 +1729,38 @@ impl Editor {
             return;
         }
         let ix = self.doc.line_at(self.head);
-        let shaped = self.shape(ix, window);
+        let shaped = self.list.shaped.get(&ix).cloned().unwrap_or_else(|| Rc::new(self.shape(ix, window)));
         let caret = shaped.position(shaped.display.to_display(self.head)).y;
-        let viewport = self.list.viewport_bounds();
+        let viewport = self.list.bounds;
         let margin = if self.field.is_some() { px(0.) } else { px(SCROLL_MARGIN) };
-        let bounds = self.list.bounds_for_item(ix);
-        let top = self.list.logical_scroll_top();
-        // Lines just inserted below aren't measured yet, so pixel offsets past them would be off: measure first.
-        if bounds.is_none() && ix > top.item_ix && self.field.is_none() && !std::mem::take(&mut self.remeasured) {
-            self.remeasured = true;
-            self.autoscroll = true;
-            self.list.reset(self.doc.lines.len());
-            self.list.scroll_to(top);
-            return window.on_next_frame(|window, _| window.refresh());
-        }
-        self.remeasured = false;
+        let Some(bounds) = self.list.bounds_for_item(ix) else { return };
         let before = self.scroll_offset();
-        match bounds.map(|bounds| bounds.top() + caret) {
-            Some(y) if y + shaped.line_height + margin > viewport.bottom() => {
-                self.list.scroll_by(y + shaped.line_height + margin - viewport.bottom())
-            }
-            Some(y) if y - margin >= viewport.top() || top.item_ix != ix => return,
-            _ => {
-                let offset_in_item = (caret - margin).max(px(0.));
-                self.list.scroll_to(ListOffset { item_ix: ix, offset_in_item });
-            }
+        let y = bounds.top() + caret;
+        if y + shaped.line_height + margin > viewport.bottom() {
+            self.set_scroll_offset(before + y + shaped.line_height + margin - viewport.bottom());
+        } else if y < viewport.top() + margin {
+            self.set_scroll_offset(before + y - viewport.top() - margin);
+        } else {
+            return;
         }
         // Longer jumps glide there, so it's clear where the view went.
         let after = self.scroll_offset();
+        if before == after {
+            return;
+        }
         if self.field.is_none() && (self.coast.is_some() || (after - before).abs() > shaped.line_height * 2.) {
             self.set_scroll_offset(before);
-            self.start_coast(Coast::Glide { from: before, to: after, start: Instant::now(), duration: GLIDE });
+            self.start_coast(Coast::Glide { from: before, to: after, start: Instant::now(), duration: GLIDE, follow_caret: true });
         }
         window.on_next_frame(|window, _| window.refresh());
     }
 
-    /// gpui forgets every line's height when the width changes and measures only the visible ones again,
-    /// so the rest would count as 0 px and scrolling would stop early: measure them all. Zooming changes them too.
-    fn remeasure(&mut self, width: Pixels) {
-        let measured = (width, theme::zoom());
-        if std::mem::replace(&mut self.width, measured) != measured {
-            let top = self.list.logical_scroll_top();
-            self.list.reset(self.doc.lines.len());
-            self.list.scroll_to(top);
-        }
-    }
-
-    /// How far the note is scrolled down, in pixels.
     fn scroll_offset(&self) -> Pixels {
-        -self.list.scroll_px_offset_for_scrollbar().y
+        self.list.offset
     }
 
-    fn set_scroll_offset(&self, offset: Pixels) {
-        self.list.set_offset_from_scrollbar(point(px(0.), -offset.max(px(0.))));
+    fn set_scroll_offset(&mut self, offset: Pixels) {
+        self.list.offset = offset.clamp(Pixels::ZERO, self.list.max_offset());
     }
 
     fn start_coast(&mut self, coast: Coast) {
@@ -1738,7 +1778,7 @@ impl Editor {
             return;
         }
         let (offset, done) = match coast {
-            Coast::Glide { from, to, start, duration } => {
+            Coast::Glide { from, to, start, duration, .. } => {
                 let t = (start.elapsed().as_secs_f32() / duration.as_secs_f32()).min(1.);
                 (*from + (*to - *from) * (1. - (1. - t).powi(3)), t >= 1.)
             }
@@ -1754,23 +1794,31 @@ impl Editor {
         self.coast_at = self.scroll_offset();
         // Finished, or held up at either end.
         if done || (self.coast_at - offset).abs() > px(0.5) {
+            // A long jump crosses estimated rows. Check the destination after layout.
+            self.autoscroll |= matches!(self.coast, Some(Coast::Glide { follow_caret: true, .. }));
             self.coast = None;
         } else {
             window.request_animation_frame();
         }
     }
 
-    /// Takes over scrolling from the list: wheel steps glide, and touchpad swipes fling.
+    fn stop_swipe(&mut self) {
+        self.swipe_end = None;
+        self.swipe.clear();
+    }
+
+    /// Wheel steps glide. Pixel deltas follow the fingers directly.
     fn scroll_wheel(&mut self, event: &ScrollWheelEvent, cx: &mut Context<Self>) {
         match event.delta {
             ScrollDelta::Lines(lines) => {
+                self.stop_swipe();
                 let from = self.scroll_offset();
                 let base = match self.coast {
                     Some(Coast::Glide { to, .. }) => to,
                     _ => from,
                 };
-                let to = (base - px(WHEEL_LINE) * lines.y).clamp(px(0.), self.list.max_offset_for_scrollbar().height);
-                self.start_coast(Coast::Glide { from, to, start: Instant::now(), duration: WHEEL_GLIDE });
+                let to = (base - px(WHEEL_LINE) * lines.y).clamp(px(0.), self.list.max_offset());
+                self.start_coast(Coast::Glide { from, to, start: Instant::now(), duration: WHEEL_GLIDE, follow_caret: false });
             }
             ScrollDelta::Pixels(delta) => {
                 self.coast = None;
@@ -1778,10 +1826,27 @@ impl Editor {
                 self.swipe.retain(|(at, _)| now - *at < SWIPE_SAMPLE);
                 self.swipe.push((now, delta.y));
                 self.set_scroll_offset(self.scroll_offset() - delta.y);
-                self.swipe_end = cx.spawn(async move |this, cx| {
-                    cx.background_executor().timer(SWIPE_PAUSE).await;
-                    this.update(cx, |this, cx| this.fling(cx)).ok();
-                });
+                // One sleeper per gesture. Frequent input only moves the deadline.
+                self.swipe_deadline = cx.background_executor().now() + SWIPE_PAUSE;
+                if self.swipe_end.is_none() {
+                    self.swipe_end = Some(cx.spawn(async move |this, cx| {
+                        loop {
+                            let next = this.update(cx, |this, cx| {
+                                let wait = this.swipe_deadline.saturating_duration_since(cx.background_executor().now());
+                                if wait.is_zero() {
+                                    this.swipe_end = None;
+                                    this.fling(cx);
+                                }
+                                wait
+                            });
+                            let Ok(wait) = next else { break };
+                            if wait.is_zero() {
+                                break;
+                            }
+                            cx.background_executor().timer(wait).await;
+                        }
+                    }));
+                }
             }
         }
         cx.notify();
@@ -1812,8 +1877,8 @@ impl Editor {
 
     /// The scrollbar's track and thumb heights and the furthest scroll offset, when the note overflows.
     fn scrollbar(&self) -> Option<(Pixels, Pixels, Pixels)> {
-        let max = self.list.max_offset_for_scrollbar().height;
-        let viewport = self.list.viewport_bounds().size.height;
+        let max = self.list.max_offset();
+        let viewport = self.list.bounds.size.height;
         let track = viewport - px(SCROLLBAR_BOTTOM) - px(4.);
         if self.field.is_some() || max <= px(0.) || track <= px(0.) {
             return None;
@@ -1843,8 +1908,8 @@ impl Editor {
                     MouseButton::Left,
                     cx.listener(|this, event: &MouseDownEvent, _, cx| {
                         cx.stop_propagation();
+                        this.stop_swipe();
                         this.coast = None;
-                        this.list.scrollbar_drag_started();
                         this.thumb_drag = Some((event.position.y, this.scroll_offset()));
                         cx.notify();
                     }),
@@ -1862,7 +1927,6 @@ impl Editor {
             (None, false) => (lines[last].start..lines[last].start, format!("{layout}\n")),
             (None, true) => return cx.notify(),
         };
-        let added = new.matches('\n').count() as isize - self.text[range.clone()].matches('\n').count() as isize;
         let moved = |offset: usize| match offset {
             _ if offset <= range.start => offset,
             _ => (offset + new.len()).saturating_sub(range.len()).max(range.start),
@@ -1870,24 +1934,12 @@ impl Editor {
         let (selection, reveal) = ((moved(self.anchor), moved(self.head)), self.reveal.clone());
         self.step(range, &new, selection, cx);
         (self.reveal, self.autoscroll) = (reveal, false);
-        // The diagram is now drawn under another line: keep its motion and picture there.
-        let to = last.saturating_add_signed(added);
-        if let Some(shake) = self.shakes.remove(&last) {
-            self.shakes.insert(to, shake);
-        }
-        if let Some(drawn) = self.diagrams.remove(&last) {
-            self.diagrams.insert(to, drawn);
-        }
     }
 
     /// The first and last line of the ```` ```mermaid ```` block that line `ix` is in.
     fn diagram_block(&self, ix: usize) -> Option<(usize, usize)> {
-        let lines = &self.doc.lines;
-        let code = |ix: &usize| matches!(lines[*ix].block, Block::Code { .. });
-        let last = (ix..lines.len()).take_while(code).find(|ix| matches!(lines[*ix].block, Block::Code { last: true, .. }))?;
-        lines[last].diagram.as_ref()?;
-        let first = (0..=ix).rev().take_while(code).find(|ix| matches!(lines[*ix].block, Block::Code { first: true, .. }))?;
-        Some((first, last))
+        let (before, after) = self.doc.lines.get(ix)?.diagram_rows?;
+        Some((ix - before, ix + after))
     }
 
     /// Whether a diagram's source is hidden: the selection is elsewhere.
@@ -1905,12 +1957,8 @@ impl Editor {
                 (Some(drawn), true)
             }
             Some(None) => (self.diagrams.get(&last).cloned(), false),
-            // Still drawing a changed source: show the previous picture as if current, so nothing jumps.
-            None => {
-                let previous = self.diagrams.get(&last).cloned();
-                let shown = previous.is_some();
-                (previous, shown)
-            }
+            // Never flash the source on a cold load. A parse failure above reveals it.
+            None => (self.diagrams.get(&last).cloned(), true),
         }
     }
 
@@ -1953,31 +2001,177 @@ impl Editor {
         div().w_full().py(px(12.)).flex().justify_center().child(div().flex_none().child(shown))
     }
 
-    fn render_line(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let column = self.column(window);
-        let mut diagram = None;
-        if let Some((first, last)) = self.diagram_block(ix) {
-            let (drawn, current) = self.drawn(last, window, cx);
-            let collapsed = current && self.collapsed(first, last);
-            if collapsed && ix != last {
-                return div().into_any_element();
-            }
-            // Wide diagrams may leave the text column, so their text stays readable.
-            let room = (window.viewport_size().width - px(self.inset) - px(GUTTER) * 2.).max(column);
-            diagram = drawn.filter(|_| ix == last).map(|drawn| self.render_diagram(last, drawn, room, window, cx));
-            if collapsed {
-                return div()
-                    .w_full()
-                    .flex()
-                    .justify_center()
-                    .when(ix + 1 == self.doc.lines.len() && self.field.is_none(), |this| this.pb(px(BOTTOM)))
-                    .child(div().w(column).flex_none().children(diagram))
-                    .into_any_element();
-            }
+    fn script_block(&self, first: usize) -> Option<Range<usize>> {
+        let opening = self.doc.lines.get(first)?;
+        opening.script.as_ref()?;
+        let closing = self.doc.lines[first + 1..].iter().find(|line| matches!(line.block, Block::Code { last: true, .. }))?;
+        Some(opening.start..closing.end)
+    }
+
+    fn script_running(&self) -> bool {
+        self.script_run.as_ref().is_some_and(|run| matches!(run.state, ScriptState::Running { .. }))
+    }
+
+    fn run_script(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if self.script_running() {
+            return;
         }
-        let shaped = self.shape(ix, window);
+        let Some(block) = self.script_block(ix) else { return };
+        let script = self.doc.lines[ix].script.clone().unwrap();
+        let result = cx.background_spawn(script.run());
+        let task = cx.spawn(async move |this, cx| {
+            let (status, output, failed) = match result.await {
+                Ok((status, output)) if status.success() => ("Finished".into(), output, false),
+                Ok((status, output)) => {
+                    let label = status.code().map_or_else(|| status.to_string(), |code| format!("Exited with code {code}"));
+                    (label, output, true)
+                }
+                Err(error) => ("Couldn't run".into(), error, true),
+            };
+            this.update(cx, |this, cx| {
+                let Some(run) = &mut this.script_run else { return };
+                fonts::ensure(&output, cx);
+                run.state = ScriptState::Finished { status, output: output.into(), failed };
+                cx.notify();
+            })
+            .ok();
+        });
+        self.script_run = Some(ScriptRun { block, state: ScriptState::Running { _task: task }, scroll: ScrollHandle::new() });
+        cx.notify();
+    }
+
+    fn script_output_at(&self, position: Point<Pixels>) -> bool {
+        self.script_run.as_ref().is_some_and(|run| {
+            matches!(run.state, ScriptState::Finished { .. })
+                && run.scroll.bounds().contains(&position)
+                && self.list.bounds_for_item(self.doc.line_at(run.block.end)).is_some_and(|bounds| bounds.contains(&position))
+        })
+    }
+
+    fn render_script_output(&self, ix: usize, left: Pixels, cx: &mut Context<Self>) -> Option<Div> {
+        let run = self.script_run.as_ref().filter(|run| self.doc.line_at(run.block.end) == ix)?;
+        let (status, output, failed, button) = match &run.state {
+            ScriptState::Running { .. } => ("Running…", None, false, "Stop"),
+            ScriptState::Finished { status, output, failed } => {
+                let output = if output.is_empty() { "No output".into() } else { output.clone() };
+                (status.as_str(), Some(output), *failed, "Close")
+            }
+        };
+        Some(
+            div()
+                .ml(left)
+                .mt(px(4.))
+                .mb(px(8.))
+                .block_mouse_except_scroll()
+                .cursor_default()
+                .rounded(px(8.))
+                .border_1()
+                .border_color(theme::outline())
+                .bg(theme::surface())
+                .overflow_hidden()
+                .text_size(px(13.))
+                .line_height(px(20.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .px(px(12.))
+                        .py(px(6.))
+                        .child(
+                            div()
+                                .text_color(if failed { theme::error() } else { theme::text() })
+                                .child(status.to_string()),
+                        )
+                        .child(
+                            div()
+                                .id("close-script-output")
+                                .cursor_pointer()
+                                .rounded(px(5.))
+                                .px(px(8.))
+                                .text_color(theme::soft())
+                                .hover(|style| style.bg(theme::raised()).text_color(theme::text()))
+                                .child(button)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.script_run = None;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .children(output.map(|output| {
+                    div()
+                        .id("script-output")
+                        .track_scroll(&run.scroll)
+                        .occlude()
+                        .overflow_scroll()
+                        .max_h(px(144.))
+                        .px(px(12.))
+                        .py(px(8.))
+                        .border_t_1()
+                        .border_color(theme::border())
+                        .font_family(fonts::MONO)
+                        .whitespace_nowrap()
+                        .child(output)
+                })),
+        )
+    }
+
+    fn render_line(
+        &mut self,
+        ix: usize,
+        drawn: Option<Drawn>,
+        collapsed: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let column = self.column(window);
+        let diagram = drawn.map(|drawn| {
+            let room = (window.viewport_size().width - px(self.inset) - px(GUTTER) * 2.).max(column);
+            self.render_diagram(ix, drawn, room, window, cx)
+        });
+        if collapsed {
+            return div()
+                .w_full()
+                .flex()
+                .justify_center()
+                .when(ix + 1 == self.doc.lines.len(), |this| this.pb(px(BOTTOM)))
+                .child(div().w(column).flex_none().children(diagram))
+                .into_any_element();
+        }
+        let shaped = if let Some(shaped) = self.list.shaped.get(&ix) {
+            shaped.clone()
+        } else {
+            let shaped = Rc::new(self.shape(ix, window));
+            self.list.shaped.insert(ix, shaped.clone());
+            shaped
+        };
         let line = &self.doc.lines[ix];
         let height = shaped.height;
+        let script_output = self.render_script_output(ix, shaped.origin.x - px(CODE_INSET), cx);
+        let run = line.script.as_ref().map(|_| {
+            let running = self.script_running();
+            div()
+                .id(("run-script", ix))
+                .absolute()
+                .top(shaped.origin.y)
+                .right(px(8.))
+                .w(px(RUN_WIDTH - 8.))
+                .h(shaped.line_height)
+                .flex()
+                .justify_center()
+                .items_center()
+                .rounded(px(5.))
+                .text_size(px(12.))
+                .text_color(if running { theme::muted() } else { theme::accent() })
+                .child("Run")
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .when(!running, |button| {
+                    button.cursor_pointer().hover(|style| style.bg(theme::raised())).on_click(cx.listener(move |this, _, _, cx| {
+                        this.run_script(ix, cx);
+                    }))
+                })
+        });
         let selection = self.selection();
         let focused = self.focus.is_focused(window);
 
@@ -2232,9 +2426,11 @@ impl Editor {
                     .w(column)
                     .flex_none()
                     .child(painting.w_full().h(height))
+                    .children(run)
                     .children(marker)
                     .children(images)
                     .children(diagram)
+                    .children(script_output)
                     .children(placeholder),
             )
             .into_any_element()
@@ -2332,12 +2528,14 @@ impl EntityInputHandler for Editor {
             let selection = if self.anchor > self.head { (inner.1, inner.0) } else { inner };
             return self.step(range, &wrapped, selection, cx);
         }
-        // Typing what the suggestion says shrinks it, without asking the model again.
-        let rest = self
+        // Typing what the suggestion says shrinks it, without asking the model again; typing all of it takes it.
+        let typed = self
             .suggestion
-            .as_ref()
-            .filter(|(at, text)| range == (*at..*at) && !new.is_empty() && text.len() > new.len() && text.starts_with(new))
-            .map(|(at, text)| (at + new.len(), text[new.len()..].to_string()));
+            .take_if(|(at, text)| range == (*at..*at) && !new.is_empty() && text.starts_with(new));
+        if typed.as_ref().is_some_and(|(_, text)| text.len() == new.len()) {
+            complete::outcome(true);
+        }
+        let rest = typed.filter(|(_, text)| text.len() > new.len()).map(|(at, text)| (at + new.len(), text[new.len()..].to_string()));
         let caret = range.start + new.len();
         self.edit(range, new, (caret, caret), cx);
         match rest {
@@ -2380,7 +2578,7 @@ impl EntityInputHandler for Editor {
         let end = shaped.display.to_display(range.end.min(self.doc.lines[ix].end));
         let rect = shaped.rects(shaped.display.to_display(range.start)..end).into_iter().next()?;
         // Lines are centered in the list, as `offset_at` assumes too.
-        let left = (self.list.viewport_bounds().size.width - self.column(window)) / 2.;
+        let left = (self.list.bounds.size.width - self.column(window)) / 2.;
         Some(Bounds::new(item.origin + point(left, px(0.)) + rect.origin, rect.size))
     }
 
@@ -2460,24 +2658,26 @@ impl Render for Editor {
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
                 this.drop_files(paths.paths(), window.mouse_position(), window, cx);
             }))
-            // Before the list, so it lays out with every line measured.
             .child({
                 let editor = editor.clone();
-                canvas(move |bounds, _, cx| editor.update(cx, |editor, _| editor.remeasure(bounds.size.width)), |_, _, _, _| {})
-                    .absolute()
-                    .size_full()
+                canvas(
+                    move |bounds, window, cx| editor.update(cx, |editor, cx| editor.layout_lines(bounds, window, cx)),
+                    viewport::paint_lines,
+                )
+                .size_full()
             })
-            .child(list(self.list.clone(), cx.processor(Self::render_line)).size_full())
             .child(
                 canvas(
                     |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
                     move |bounds, hitbox, window, cx| {
                         let focus = editor.read(cx).focus.clone();
                         if editor.read(cx).field.is_none() {
-                            // Registered after the list's own handler, so it runs first and replaces it.
                             let scrolled = editor.clone();
                             window.on_mouse_event(move |event: &ScrollWheelEvent, phase, window, cx| {
-                                if phase == DispatchPhase::Bubble && hitbox.should_handle_scroll(window) {
+                                if phase == DispatchPhase::Bubble
+                                    && hitbox.should_handle_scroll(window)
+                                    && !scrolled.read(cx).script_output_at(event.position)
+                                {
                                     cx.stop_propagation();
                                     scrolled.update(cx, |editor, cx| editor.scroll_wheel(event, cx));
                                 }
@@ -2733,7 +2933,7 @@ mod tests {
         editor.update(cx, |editor, _| {
             assert!(editor.coast.is_none());
             let last = editor.list.bounds_for_item(editor.doc.lines.len() - 1).unwrap();
-            assert!(last.top() < editor.list.viewport_bounds().bottom(), "the caret's line is in view");
+            assert!(last.top() < editor.list.bounds.bottom(), "the caret's line is in view");
         });
     }
 
@@ -2783,7 +2983,7 @@ mod tests {
         cx.run_until_parked();
         let (thumb, max, right) = editor.read_with(cx, |editor, _| {
             let (_, thumb, max) = editor.scrollbar().expect("a long note has a scrollbar");
-            (thumb, max, editor.list.viewport_bounds().right())
+            (thumb, max, editor.list.bounds.right())
         });
         let grab = point(right - px(6.), px(4.) + thumb / 2.);
         cx.simulate_mouse_down(grab, MouseButton::Left, Modifiers::none());
@@ -2796,11 +2996,134 @@ mod tests {
     }
 
     #[gpui::test]
+    fn clicking_run_places_output_below_its_script(cx: &mut TestAppContext) {
+        use gpui::{Modifiers, point};
+        let text = "```python\nprint(21 * 2)\n```\n\nAfter";
+        let (editor, cx) = open(cx, text);
+        cx.run_until_parked();
+        let button = editor.update_in(cx, |editor, window, _| {
+            let bounds = editor.list.bounds_for_item(0).unwrap();
+            let shaped = editor.shape(0, window);
+            let column_right = bounds.left() + (bounds.size.width + editor.column(window)) / 2.;
+            let center = px(8. + (super::RUN_WIDTH - 8.) / 2.);
+            point(column_right - center, bounds.top() + shaped.origin.y + shaped.line_height / 2.)
+        });
+        cx.simulate_click(button, Modifiers::none());
+        editor.read_with(cx, |editor, _| {
+            assert!(editor.script_run.is_some());
+            assert_eq!(editor.text, text);
+            assert_eq!(editor.selection(), 0..0);
+        });
+        cx.run_until_parked();
+        editor.update_in(cx, |editor, window, cx| {
+            let closing = editor.list.bounds_for_item(2).unwrap();
+            assert!(closing.size.height > editor.shape(2, window).height);
+            assert_eq!(closing.bottom(), editor.list.bounds_for_item(3).unwrap().top());
+
+            editor.step(0..0, "Before\n\n", (0, 0), cx);
+            let run = editor.script_run.as_ref().unwrap();
+            assert_eq!(editor.doc.line_at(run.block.end), 4);
+            assert_eq!(&editor.text[run.block.clone()], "```python\nprint(21 * 2)\n```");
+
+            let at = editor.text.find("21").unwrap();
+            editor.step(at..at + 2, "22", (0, 0), cx);
+            assert!(editor.script_run.is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn large_notes_shape_only_visible_rows_and_reuse_them(cx: &mut TestAppContext) {
+        use std::rc::Rc;
+        let (editor, cx) = open(cx, &"a short line\n".repeat(5000));
+        cx.run_until_parked();
+        let initial = editor.read_with(cx, |editor, _| {
+            assert!(editor.list.shaped.len() < 100);
+            assert!(editor.list.max_offset() > px(130_000.));
+            editor.list.shaped[&1].clone()
+        });
+        editor.update(cx, |editor, cx| {
+            editor.set_scroll_offset(px(15.));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        editor.update(cx, |editor, cx| {
+            assert!(Rc::ptr_eq(&initial, &editor.list.shaped[&1]));
+            let start = editor.doc.lines[1].start;
+            editor.step(start..start + 1, "the", (start, start), cx);
+        });
+        cx.run_until_parked();
+        editor.read_with(cx, |editor, _| assert_eq!(editor.list.shaped[&1].display.text, "the short line"));
+    }
+
+    #[gpui::test]
+    fn a_cold_diagram_never_flashes_its_source(cx: &mut TestAppContext) {
+        let (editor, cx) = open(cx, "Intro\n```mermaid\nflowchart TD\n A --> B\n B --> C\n```\nAfter");
+        let check = |cx: &mut VisualTestContext| editor.read_with(cx, |editor, _| {
+            assert!((1..=5).all(|ix| !editor.list.shaped.contains_key(&ix)));
+            let after = editor.list.bounds_for_item(6).unwrap();
+            if editor.list.shaped.contains_key(&6) {
+                assert!(editor.diagrams.contains_key(&5));
+                return Some(after.top());
+            }
+            None
+        });
+        let initial = check(cx);
+        cx.run_until_parked();
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        let loaded = check(cx).expect("the diagram and following text appeared");
+        assert!(initial.is_none_or(|y| y == loaded));
+        editor.update(cx, |editor, cx| {
+            let at = editor.doc.lines[2].start;
+            editor.select(at, at, cx);
+        });
+        cx.run_until_parked();
+        editor.read_with(cx, |editor, _| assert!(editor.list.shaped.contains_key(&2)));
+    }
+
+    #[gpui::test]
+    fn scrolling_up_into_a_new_diagram_keeps_the_text_below_anchored(cx: &mut TestAppContext) {
+        let text = "before\n".repeat(150) + "```mermaid\nflowchart TD\n A --> B\n B --> C\n```\nAfter\n" + &"end\n".repeat(150);
+        let (editor, cx) = open(cx, &text);
+        cx.run_until_parked();
+        editor.update(cx, |editor, cx| {
+            assert!(editor.diagrams.is_empty());
+            let top = editor.list.bounds_for_item(155).unwrap().top();
+            editor.set_scroll_offset(top);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        for step in 1..=8 {
+            editor.update(cx, |editor, cx| {
+                editor.set_scroll_offset(editor.scroll_offset() - px(10.));
+                cx.notify();
+            });
+            cx.run_until_parked();
+            editor.read_with(cx, |editor, _| {
+                assert_eq!(editor.list.bounds_for_item(155).unwrap().top(), px(10. * step as f32));
+            });
+        }
+        editor.read_with(cx, |editor, _| assert!(editor.diagrams.contains_key(&154)));
+    }
+
+    #[gpui::test]
+    fn invalid_mermaid_stays_editable(cx: &mut TestAppContext) {
+        let (editor, cx) = open(cx, "```mermaid\ngraph TD\n A -->\n```\nAfter");
+        cx.run_until_parked();
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        editor.read_with(cx, |editor, _| {
+            assert_eq!(editor.list.shaped[&2].display.text, " A -->");
+            assert!(editor.list.shaped.contains_key(&4));
+        });
+    }
+
+    #[gpui::test]
     fn resizing_keeps_the_whole_note_scrollable(cx: &mut TestAppContext) {
         use gpui::size;
         let (editor, cx) = open(cx, &"line\n".repeat(300));
         cx.run_until_parked();
-        let max = |cx: &mut VisualTestContext| editor.read_with(cx, |editor, _| editor.list.max_offset_for_scrollbar().height);
+        let max = |cx: &mut VisualTestContext| editor.read_with(cx, |editor, _| editor.list.max_offset());
         let before = max(cx);
         cx.simulate_resize(size(px(700.), px(600.)));
         cx.run_until_parked();

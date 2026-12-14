@@ -228,7 +228,21 @@ impl Render for Settings {
                         )
                         .on_click(cx.listener(|this, _, window, cx| this.toggle_autocomplete(window, cx))),
                     )
-                    .when(theme::autocomplete(), |this| this.children(thresholds)),
+                    .when(theme::autocomplete(), |this| {
+                        this.children(thresholds).child(
+                            toggle(
+                                "learn",
+                                "Learn from what I take",
+                                "Keeps each suggestion, the text before it and whether you took it on this computer, and \
+                                 tunes when to suggest to that",
+                                theme::learn(),
+                            )
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                theme::set_learn(!theme::learn());
+                                this.apply(theme::current_index(), theme::translucent(), theme::captions(), window, cx);
+                            })),
+                        )
+                    }),
             )
     }
 }

@@ -5,7 +5,10 @@
 //! what ends up on screen, plus the mapping between screen and source offsets.
 
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, LinkType, Options, Parser, Tag, TagEnd};
-use crate::syntax::{self, Token};
+use crate::{
+    script::{Language, Script},
+    syntax::{self, Token},
+};
 use std::ops::Range;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -60,7 +63,11 @@ pub struct Line {
     pub marker: Option<(Marker, usize)>,
     pub images: Vec<Image>,
     /// Source of the closed ```` ```mermaid ```` block this line closes, drawn beneath it.
-    pub diagram: Option<String>,
+    pub diagram: Option<std::sync::Arc<str>>,
+    /// Distances to the opening and closing fence, unchanged by edits above the block.
+    pub diagram_rows: Option<(usize, usize)>,
+    /// Runnable code from the fenced block this line opens.
+    pub script: Option<Script>,
     spans: Vec<(Range<usize>, Style)>,
     hides: Vec<Hide>,
 }
@@ -247,6 +254,8 @@ pub fn plain(src: &str) -> Doc {
             marker: None,
             images: Vec::new(),
             diagram: None,
+            diagram_rows: None,
+            script: None,
             spans: Vec::new(),
             hides: Vec::new(),
         };
@@ -268,6 +277,7 @@ impl Builder<'_> {
         let mut open: Vec<OpenLink> = Vec::new();
         let mut table: Option<(Range<usize>, Vec<Alignment>, Vec<TableRow>)> = None;
         let mut in_code = false;
+        let mut script = None;
         let mut text_end = usize::MAX;
 
         for (event, range) in Parser::new_ext(src, options).into_offset_iter() {
@@ -292,16 +302,25 @@ impl Builder<'_> {
                 Event::Start(Tag::CodeBlock(kind)) => {
                     in_code = true;
                     let lang = match &kind {
-                        CodeBlockKind::Fenced(info) => Some(info.split([' ', ',']).next().unwrap_or("")),
+                        CodeBlockKind::Fenced(info) => Some(info.split(|c: char| c.is_whitespace() || c == ',').next().unwrap_or("")),
                         CodeBlockKind::Indented => None,
                     };
-                    self.code_block(&range, lang);
+                    if let Some((first, last)) = self.code_block(&range, lang)
+                        && let Some(language) = lang.and_then(Language::from_fence)
+                    {
+                        script = Some((first, self.doc.lines[last].start, Script { language, source: String::new() }));
+                    }
                 }
                 Event::Start(Tag::MetadataBlock(_)) => {
                     in_code = true;
                     self.code_block(&range, Some("yaml"));
                 }
-                Event::End(TagEnd::CodeBlock | TagEnd::MetadataBlock(_)) => in_code = false,
+                Event::End(TagEnd::CodeBlock | TagEnd::MetadataBlock(_)) => {
+                    in_code = false;
+                    if let Some((first, _, script)) = script.take() {
+                        self.doc.lines[first].script = Some(script);
+                    }
+                }
                 Event::Start(Tag::HtmlBlock) => self.style(&range, |style| style.muted = true),
                 Event::InlineHtml(_) => self.style(&range, |style| style.muted = true),
                 Event::Rule => {
@@ -359,7 +378,18 @@ impl Builder<'_> {
                         self.link(link);
                     }
                 }
-                Event::Text(_) if !in_code => {
+                Event::Text(text) if in_code => {
+                    if let Some((_, closing, body)) = &mut script {
+                        // The parser removes quote and list prefixes and the fence's indentation.
+                        // A fence-like suffix on a code line is still part of the body.
+                        if range.end <= *closing {
+                            body.source.push_str(&text);
+                        } else {
+                            script = None;
+                        }
+                    }
+                }
+                Event::Text(_) => {
                     // A gap before a text event that ends in a backslash is an escape.
                     if range.start > 0
                         && src.as_bytes()[range.start - 1] == b'\\'
@@ -480,8 +510,8 @@ impl Builder<'_> {
         }
     }
 
-    /// `lang` is the fenced block's language, `None` for an indented block.
-    fn code_block(&mut self, range: &Range<usize>, lang: Option<&str>) {
+    /// Styles the block and returns the opening and closing lines of a fenced block.
+    fn code_block(&mut self, range: &Range<usize>, lang: Option<&str>) -> Option<(usize, usize)> {
         let covered = self.covered(range);
         let (first, last) = (covered.start, covered.end - 1);
         self.code_columns
@@ -489,7 +519,7 @@ impl Builder<'_> {
         for ix in covered {
             self.doc.lines[ix].block = Block::Code { first: ix == first, last: ix == last };
         }
-        let Some(lang) = lang else { return };
+        let lang = lang?;
         let reveal = range.start..self.doc.lines[last].end;
         let opening = &self.src[range.start..self.doc.lines[first].end];
         let fence = opening.chars().next().unwrap_or('`');
@@ -504,7 +534,12 @@ impl Builder<'_> {
             self.hide(closing.start + text.len() - bar..closing.end, reveal, "");
             if lang == "mermaid" {
                 let body = self.src[self.doc.lines[first].end + 1..closing.start].trim_end();
-                self.doc.lines[last].diagram = (!body.trim().is_empty()).then(|| body.to_string());
+                if !body.trim().is_empty() {
+                    self.doc.lines[last].diagram = Some(body.into());
+                    for (before, line) in self.doc.lines[first..=last].iter_mut().enumerate() {
+                        line.diagram_rows = Some((before, last - first - before));
+                    }
+                }
             }
         }
         let src = self.src;
@@ -515,6 +550,7 @@ impl Builder<'_> {
                 self.style(&shift(&part, line.start as isize), |style| style.syntax = Some(token));
             }
         }
+        (closed && bar >= width).then_some((first, last))
     }
 
     fn link(&mut self, link: OpenLink) {
@@ -868,6 +904,21 @@ mod tests {
         };
         assert_eq!(tokens(1), [Token::Keyword, Token::Number]);
         assert!(tokens(2).is_empty() && tokens(4).is_empty());
+    }
+
+    #[test]
+    fn runnable_fences_use_the_parsed_code_body() {
+        let src = "> ~~~PY\r\n> if True:\r\n>     print('ok')\r\n> ~~~\r\n\r\n```javascript\nconsole.log(42);\n```";
+        let doc = parse(src);
+        let scripts: Vec<_> = doc.lines.iter().filter_map(|line| line.script.as_ref()).collect();
+        assert_eq!(scripts.len(), 2);
+        assert_eq!(scripts[0].language, Language::Python);
+        assert_eq!(scripts[0].source, "if True:\n    print('ok')\n");
+        assert_eq!(scripts[1].language, Language::JavaScript);
+        assert_eq!(scripts[1].source, "console.log(42);\n");
+        for src in ["```sh\necho hi\n```", "````js\nconsole.log(42);\n```", "```js\n// Unclosed ```"] {
+            assert!(parse(src).lines.iter().all(|line| line.script.is_none()));
+        }
     }
 
     #[test]

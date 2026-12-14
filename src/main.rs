@@ -8,12 +8,14 @@ mod fonts;
 mod markdown;
 mod notes;
 mod palette;
+mod script;
 mod settings;
 mod syntax;
 mod theme;
 
 use editor::{Editor, EditorEvent};
 use find::{Find, FindClosed};
+use futures::{FutureExt, future::Shared};
 use gpui::{prelude::*, *};
 use notes::{Entry, Note};
 use palette::{Palette, PaletteEvent};
@@ -28,6 +30,19 @@ actions!(
     noted,
     [Quit, Save, SaveAs, NewNote, OpenPath, NextNote, PreviousNote, ToggleSidebar, TogglePalette, ToggleSettings, FindInNote, ReplaceInNote, ZoomIn, ZoomOut]
 );
+
+type Saved = (Note, Result<Option<PathBuf>, String>);
+
+fn persist(mut note: Note, text: &str, draft: bool) -> Saved {
+    let result = if draft && text.trim().is_empty() {
+        note.discard().map(|()| None)
+    } else if draft {
+        std::fs::create_dir_all(note.folder()).and_then(|()| note.write(text))
+    } else {
+        note.write(text)
+    };
+    (note, result.map_err(|error| error.to_string()))
+}
 
 struct Workspace {
     editor: Entity<Editor>,
@@ -44,6 +59,9 @@ struct Workspace {
     find: Option<Entity<Find>>,
     error: Option<SharedString>,
     save: Option<Task<()>>,
+    /// The debounce can be cancelled. A disk write must finish before another starts.
+    writing: Option<Shared<Task<Saved>>>,
+    listing: Option<Task<()>>,
     /// Set once closing was refused because saving failed; the next attempt goes through.
     close_anyway: bool,
 }
@@ -58,7 +76,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Self {
         let path = path
-            .or_else(|| notes::drafts(&drafts).into_iter().next().map(|draft| draft.path))
+            .or_else(|| notes::list(&drafts).pop().map(|draft| draft.path))
             .unwrap_or_else(|| notes::new_draft(&drafts));
         let editor = cx.new(|cx| Editor::new(SIDEBAR, cx));
         cx.subscribe_in(&editor, window, Self::on_editor_event).detach();
@@ -87,6 +105,8 @@ impl Workspace {
             find: None,
             error: None,
             save: None,
+            writing: None,
+            listing: None,
             close_anyway: false,
         };
         this.open(path, window, cx);
@@ -103,8 +123,9 @@ impl Workspace {
             Ok(text) => {
                 self.note = note;
                 self.find = None;
-                if !self.is_draft() {
+                if !self.is_draft() && self.folder != self.note.folder() {
                     self.folder = self.note.folder();
+                    self.entries.clear();
                 }
                 self.editor.update(cx, |editor, cx| {
                     editor.open(text.unwrap_or_default(), self.note.path.clone(), self.folder.clone(), cx)
@@ -134,23 +155,44 @@ impl Workspace {
         self.error = Some(message.into());
     }
 
-    fn list_notes(&mut self, cx: &App) {
-        self.entries = notes::drafts(&self.drafts);
+    fn list_notes(&mut self, cx: &mut Context<Self>) {
+        let (drafts, folder) = (self.drafts.clone(), self.folder.clone());
+        // Replacing the task cancels delivery of obsolete directory listings.
+        self.listing = Some(cx.spawn(async move |this, cx| {
+            let entries = cx.background_spawn(async move {
+                let mut entries = notes::drafts(&drafts);
+                entries.extend(notes::list(&folder));
+                entries
+            }).await;
+            this.update(cx, |this, cx| {
+                let previous = std::mem::replace(&mut this.entries, entries);
+                this.include_draft(cx);
+                if this.entries == previous {
+                    return;
+                }
+                if let Some(palette) = &this.palette {
+                    palette.update(cx, |palette, cx| palette.set_notes(&this.entries, cx));
+                }
+                for entry in &this.entries {
+                    fonts::ensure(&entry.name, cx);
+                }
+                cx.notify();
+            }).ok();
+        }));
+    }
+
+    fn include_draft(&mut self, cx: &App) {
         if self.is_draft() && !self.entries.iter().any(|entry| entry.path == self.note.path) {
             // Nothing has been written yet, so there is no file.
             let entry = Entry { path: self.note.path.clone(), name: self.title(cx), draft: true };
             self.entries.insert(0, entry);
-        }
-        self.entries.extend(notes::list(&self.folder));
-        for entry in &self.entries {
-            fonts::ensure(&entry.name, cx);
         }
     }
 
     /// Picks up changes other programs made while the window was in the background.
     fn refresh(&mut self, cx: &mut Context<Self>) {
         self.list_notes(cx);
-        if !self.note.is_dirty(self.editor.read(cx).text())
+        if self.writing.is_none() && !self.note.is_dirty(self.editor.read(cx).text())
             && let Ok(Some(text)) = self.note.read()
             && text != self.editor.read(cx).text()
         {
@@ -159,21 +201,57 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Returns whether the note on disk is up to date.
+    fn schedule_save(&mut self, cx: &mut Context<Self>) {
+        self.save = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SAVE_DELAY).await;
+            this.update(cx, |this, cx| this.autosave(cx)).ok();
+        }));
+    }
+
+    fn autosave(&mut self, cx: &mut Context<Self>) {
+        if self.writing.is_some() {
+            return self.schedule_save(cx);
+        }
+        let text = self.editor.read(cx).text();
+        if !self.note.is_dirty(text) {
+            return;
+        }
+        let (note, text, draft) = (self.note.clone(), text.to_owned(), self.is_draft());
+        let job = cx.background_spawn(async move { persist(note, &text, draft) }).shared();
+        self.writing = Some(job.clone());
+        cx.spawn(async move |this, cx| {
+            let saved = job.clone().await;
+            this.update(cx, |this, cx| {
+                // A switch or explicit save may already have consumed this result.
+                if this.writing.as_ref().is_some_and(|pending| pending.ptr_eq(&job)) {
+                    this.writing = None;
+                    this.saved(saved, cx);
+                }
+            }).ok();
+        }).detach();
+    }
+
+    fn finish_write(&mut self, cx: &mut Context<Self>) {
+        if let Some(job) = self.writing.take() {
+            let saved = cx.background_executor().block(job);
+            self.saved(saved, cx);
+        }
+    }
+
+    /// Explicit saves, note switches and closing must commit even the last keystroke.
     fn save(&mut self, cx: &mut Context<Self>) -> bool {
         self.save = None;
-        let text = self.editor.read(cx).text().to_string();
-        if !self.note.is_dirty(&text) {
+        self.finish_write(cx);
+        let text = self.editor.read(cx).text();
+        if !self.note.is_dirty(text) {
             return true;
         }
-        // An emptied draft has nothing to come back to.
-        let result = if self.is_draft() && text.trim().is_empty() {
-            self.note.discard().map(|()| None)
-        } else if self.is_draft() {
-            std::fs::create_dir_all(&self.drafts).and_then(|()| self.note.write(&text))
-        } else {
-            self.note.write(&text)
-        };
+        let result = persist(self.note.clone(), text, self.is_draft());
+        self.saved(result, cx)
+    }
+
+    fn saved(&mut self, (note, result): Saved, cx: &mut Context<Self>) -> bool {
+        self.note = note;
         match &result {
             Ok(conflict) => {
                 self.error = conflict.as_ref().map(|path| {
@@ -204,10 +282,7 @@ impl Workspace {
         match event {
             EditorEvent::Changed => {
                 self.close_anyway = false;
-                self.save = Some(cx.spawn(async move |this, cx| {
-                    cx.background_executor().timer(SAVE_DELAY).await;
-                    this.update(cx, |this, cx| this.save(cx)).ok();
-                }));
+                self.schedule_save(cx);
                 if self.is_draft() {
                     self.update_title(window, cx);
                 }
@@ -269,6 +344,7 @@ impl Workspace {
 
     /// Writes the note to a new place and continues there. A draft moves, a saved note is copied.
     fn save_to(&mut self, picked: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.finish_write(cx);
         let text = self.editor.read(cx).text().to_string();
         let mut note = Note::new(notes::with_extension(picked.clone()));
         // The dialog asked about replacing the file that was picked. If adding the extension led
@@ -288,8 +364,9 @@ impl Workspace {
         if let Err(error) = discarded {
             self.fail(format!("Saved, but the draft is still there: {error}"));
         }
-        if !self.is_draft() {
+        if !self.is_draft() && self.folder != self.note.folder() {
             self.folder = self.note.folder();
+            self.entries.clear();
         }
         self.editor.update(cx, |editor, _| {
             editor.set_directory(self.folder.clone());
@@ -357,6 +434,7 @@ impl Workspace {
             return self.close_palette(window, cx);
         }
         self.save(cx);
+        self.include_draft(cx);
         self.list_notes(cx);
         let palette = cx.new(|cx| Palette::new(&self.entries, window, cx));
         cx.subscribe_in(&palette, window, |this, _, event, window, cx| match event {
@@ -784,6 +862,60 @@ mod tests {
         assert_eq!(names(cx), [("First".into(), false)]);
         assert_eq!(count(&drafts), 0);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui::test]
+    fn autosave_updates_the_disk_snapshot_after_the_delay(cx: &mut TestAppContext) {
+        let folder = std::env::temp_dir().join(format!("noted-test-{}-autosave", std::process::id()));
+        fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("note.md");
+        fs::write(&path, "").unwrap();
+        let (workspace, cx) = cx.add_window_view(|window, cx| {
+            Workspace::new(folder.clone(), Some(path.clone()), folder.join("drafts"), window, cx)
+        });
+        cx.run_until_parked();
+        cx.simulate_input("edited");
+        cx.run_until_parked();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "");
+        cx.executor().advance_clock(super::SAVE_DELAY);
+        cx.run_until_parked();
+        assert_eq!(fs::read_to_string(path).unwrap(), "edited");
+        workspace.read_with(cx, |this, _| {
+            assert!(this.writing.is_none());
+            assert!(!this.note.is_dirty("edited"));
+        });
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[gpui::test]
+    fn switching_notes_finishes_an_autosave_and_includes_newer_edits(cx: &mut TestAppContext) {
+        let folder = std::env::temp_dir().join(format!("noted-test-{}-pending", std::process::id()));
+        fs::create_dir_all(&folder).unwrap();
+        let a = folder.join("a.md");
+        let b = folder.join("b.md");
+        fs::write(&a, "").unwrap();
+        fs::write(&b, "other").unwrap();
+        let (workspace, cx) = cx.add_window_view(|window, cx| {
+            Workspace::new(folder.clone(), Some(a.clone()), folder.join("drafts"), window, cx)
+        });
+        cx.run_until_parked();
+        cx.simulate_input("one");
+        workspace.update_in(cx, |this, window, cx| {
+            this.autosave(cx);
+            assert!(this.writing.is_some());
+            this.editor.update(cx, |editor, cx| editor.replace_selection(" two", cx));
+            this.open(b.clone(), window, cx);
+        });
+        cx.run_until_parked();
+        workspace.read_with(cx, |this, cx| {
+            assert_eq!(this.editor.read(cx).text(), "other");
+            assert_eq!(this.note.path, b);
+            assert!(!this.note.is_dirty("other"));
+            assert!(this.writing.is_none());
+        });
+        assert_eq!(fs::read_to_string(a).unwrap(), "one two");
+        assert_eq!(fs::read_dir(&folder).unwrap().count(), 2);
+        fs::remove_dir_all(folder).unwrap();
     }
 
     #[gpui::test]

@@ -13,6 +13,7 @@ use mermaid_rs_renderer::{DiagramKind, EdgeStyle, NodeShape, Theme};
 use resvg::{tiny_skia, usvg};
 use std::{
     collections::HashMap,
+    rc::Rc,
     sync::{Arc, LazyLock},
     time::{Duration, Instant},
 };
@@ -48,7 +49,7 @@ pub struct Diagram;
 
 impl Asset for Diagram {
     /// The diagram's source and its `palette`.
-    type Source = (String, [u32; 8]);
+    type Source = (Arc<str>, [u32; 8]);
     type Output = Option<Drawn>;
 
     fn load((src, palette): Self::Source, cx: &mut App) -> impl Future<Output = Self::Output> + Send + 'static {
@@ -313,6 +314,13 @@ pub struct Shake {
     /// Where the boxes rested when the held one was picked up; they step aside from it and back.
     before: Vec<Point<f32>>,
     last: Option<Instant>,
+    geometry: Option<Rc<Geometry>>,
+}
+
+/// All coordinates stay relative to the diagram, so scrolling needs no recalculation.
+struct Geometry {
+    paths: Vec<Vec<Point<f32>>>,
+    labels: Vec<Option<Point<f32>>>,
 }
 
 impl Shake {
@@ -321,7 +329,7 @@ impl Shake {
         let mut homes = graph.homes.clone();
         separate(&graph, &mut homes, None);
         let (offsets, before) = (homes.clone(), homes.clone());
-        Shake { offsets, homes, before, graph, velocities: vec![point(0., 0.); n], held: None, last: None }
+        Shake { offsets, homes, before, graph, velocities: vec![point(0., 0.); n], held: None, last: None, geometry: None }
     }
 
     /// A shake of a changed graph that keeps this one's motion if it has the same boxes.
@@ -399,6 +407,7 @@ impl Shake {
     /// Advances the springs to now. Returns whether anything still moves.
     pub fn step(&mut self) -> bool {
         let Some(last) = self.last else { return false };
+        self.geometry = None;
         let steps = ((last.elapsed().as_secs_f32().min(0.05)) / STEP) as usize;
         let held = self.held.map(|(node, _)| node);
         let mut force = vec![point(0f32, 0f32); self.offsets.len()];
@@ -431,7 +440,7 @@ impl Shake {
 
     /// The diagram at `scale` pixels per unit. `grab` starts dragging a box.
     pub fn render(
-        &self,
+        &mut self,
         scale: f32,
         grab: impl Fn(usize) -> Box<dyn Fn(&MouseDownEvent, &mut Window, &mut App)>,
     ) -> Div {
@@ -490,12 +499,15 @@ impl Shake {
                     .on_mouse_down(MouseButton::Left, grab(ix))
             })
             .collect();
-        let paths = edge_lines(&graph, &offsets);
-        let spots = label_spots(&graph, &offsets, &paths);
+        let geometry = self.geometry.get_or_insert_with(|| {
+            let paths = edge_lines(&graph, &offsets);
+            let labels = label_spots(&graph, &offsets, &paths);
+            Rc::new(Geometry { paths, labels })
+        }).clone();
         let labels: Vec<_> = graph
             .edges
             .iter()
-            .zip(&spots)
+            .zip(&geometry.labels)
             .filter_map(|(edge, spot)| {
                 let ((text, _, _), anchor) = (edge.label.as_ref()?, at((*spot)?));
                 let pill = div()
@@ -543,7 +555,7 @@ impl Shake {
         let painted = canvas(|_, _, _| {}, move |bounds, _, window, _| {
             // Where the diagram's own (0, 0) is on screen.
             let origin = bounds.origin + at(point(0., 0.));
-            paint(&graph, &offsets, &paths, scale, held, origin, window)
+            paint(&graph, &offsets, &geometry.paths, scale, held, origin, window)
         });
         div()
             .relative()
@@ -616,7 +628,13 @@ fn paint(
     }
     let color = theme::muted();
     let head = 8.;
+    let clip = window.content_mask().bounds;
+    let top = f32::from(clip.top() - origin.y) / scale - head;
+    let bottom = f32::from(clip.bottom() - origin.y) / scale + head;
     for (edge, line) in graph.edges.iter().zip(lines) {
+        if line.iter().all(|p| p.y < top) || line.iter().all(|p| p.y > bottom) {
+            continue;
+        }
         let mut points = line.clone();
         let mut arrow = |points: &mut Vec<Point<f32>>, tip: usize, from: usize| {
             let dir = points[tip] - points[from];

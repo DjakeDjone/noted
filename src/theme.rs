@@ -16,6 +16,8 @@ static CAPTIONS: AtomicBool = AtomicBool::new(false);
 static AUTOCOMPLETE: AtomicBool = AtomicBool::new(false);
 /// How sure the model must be to show a suggestion, in percent (`complete::confident`).
 static THRESHOLD: AtomicU32 = AtomicU32::new(20);
+/// Whether autocomplete keeps what you take and drop, and tunes itself to it (`complete::outcome`).
+static LEARN: AtomicBool = AtomicBool::new(true);
 /// The UI's zoom in percent.
 static ZOOM: AtomicU32 = AtomicU32::new(100);
 
@@ -182,6 +184,14 @@ pub fn set_threshold(percent: u32) {
     THRESHOLD.store(percent.clamp(1, 99), Relaxed);
 }
 
+pub fn learn() -> bool {
+    LEARN.load(Relaxed)
+}
+
+pub fn set_learn(on: bool) {
+    LEARN.store(on, Relaxed);
+}
+
 pub fn zoom() -> f32 {
     ZOOM.load(Relaxed) as f32 / 100.
 }
@@ -217,28 +227,34 @@ fn path() -> PathBuf {
 
 /// Missing or unreadable settings leave the defaults.
 pub fn load() {
-    let (theme, translucent, captions, autocomplete, zoom, threshold) = parse(&fs::read_to_string(path()).unwrap_or_default());
+    let (theme, translucent, captions, autocomplete, zoom, threshold, learn) = parse(&fs::read_to_string(path()).unwrap_or_default());
     set(theme, translucent, captions);
     set_autocomplete(autocomplete);
     set_threshold(threshold);
+    set_learn(learn);
     set_zoom(zoom);
 }
 
 pub fn save() -> io::Result<()> {
     let path = path();
     fs::create_dir_all(path.parent().unwrap_or(&path))?;
-    fs::write(path, format(current_index(), translucent(), captions(), autocomplete(), ZOOM.load(Relaxed) as i32, THRESHOLD.load(Relaxed)))
+    let settings = (current_index(), translucent(), captions(), autocomplete(), ZOOM.load(Relaxed) as i32, THRESHOLD.load(Relaxed), learn());
+    fs::write(path, format(settings))
 }
 
-fn format(theme: usize, translucent: bool, captions: bool, autocomplete: bool, zoom: i32, threshold: u32) -> String {
+fn format((theme, translucent, captions, autocomplete, zoom, threshold, learn): Settings) -> String {
     let name = THEMES[theme].name;
     format!(
-        "theme = {name}\ntranslucent = {translucent}\ncaptions = {captions}\nautocomplete = {autocomplete}\nzoom = {zoom}\nthreshold = {threshold}\n"
+        "theme = {name}\ntranslucent = {translucent}\ncaptions = {captions}\nautocomplete = {autocomplete}\nzoom = {zoom}\nthreshold = {threshold}\nlearn = {learn}\n"
     )
 }
 
-fn parse(text: &str) -> (usize, bool, bool, bool, i32, u32) {
-    let (mut theme, mut translucent, mut captions, mut autocomplete, mut zoom, mut threshold) = (0, false, false, false, 100, 20);
+/// Theme, see-through, captions, autocomplete, zoom, threshold and learning.
+type Settings = (usize, bool, bool, bool, i32, u32, bool);
+
+fn parse(text: &str) -> Settings {
+    let (mut theme, mut translucent, mut captions, mut autocomplete, mut zoom, mut threshold, mut learn) =
+        (0, false, false, false, 100, 20, true);
     for (key, value) in text.lines().filter_map(|line| line.split_once('=')) {
         match (key.trim(), value.trim()) {
             ("theme", name) => theme = THEMES.iter().position(|theme| theme.name == name).unwrap_or(0),
@@ -247,10 +263,11 @@ fn parse(text: &str) -> (usize, bool, bool, bool, i32, u32) {
             ("autocomplete", value) => autocomplete = value == "true",
             ("zoom", value) => zoom = value.parse().unwrap_or(100),
             ("threshold", value) => threshold = value.parse().unwrap_or(20),
+            ("learn", value) => learn = value != "false",
             _ => {}
         }
     }
-    (theme, translucent, captions, autocomplete, zoom, threshold)
+    (theme, translucent, captions, autocomplete, zoom, threshold, learn)
 }
 
 #[cfg(test)]
@@ -259,8 +276,8 @@ mod tests {
 
     #[test]
     fn settings_survive_a_round_trip() {
-        assert_eq!(parse(&format(2, true, false, true, 120, 40)), (2, true, false, true, 120, 40));
-        assert_eq!(parse(&format(3, false, true, false, 100, 20)), (3, false, true, false, 100, 20));
-        assert_eq!(parse("theme = Gone\nnonsense\nzoom = big\n"), (0, false, false, false, 100, 20));
+        assert_eq!(parse(&format((2, true, false, true, 120, 40, false))), (2, true, false, true, 120, 40, false));
+        assert_eq!(parse(&format((3, false, true, false, 100, 20, true))), (3, false, true, false, 100, 20, true));
+        assert_eq!(parse("theme = Gone\nnonsense\nzoom = big\n"), (0, false, false, false, 100, 20, true));
     }
 }
