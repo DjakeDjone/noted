@@ -522,6 +522,19 @@ impl Editor {
     }
 
     fn on_move(&mut self, action: &Move, window: &mut Window, cx: &mut Context<Self>) {
+        // The next word of a suggestion is accepted like Tab accepts all of it.
+        if action.motion == Motion::WordRight
+            && !action.select
+            && let Some((at, text)) = self.suggestion.take()
+        {
+            let mut words = text.char_indices().skip_while(|(_, char)| char.is_whitespace());
+            let end = words.find(|(_, char)| char.is_whitespace()).map_or(text.len(), |(ix, _)| ix);
+            self.edit(at..at, &text[..end], (at + end, at + end), cx);
+            if end < text.len() {
+                self.suggestion = Some((at + end, text[end..].into()));
+            }
+            return;
+        }
         let selection = self.selection();
         let head = match action.motion {
             Motion::Left if !action.select && !selection.is_empty() => selection.start,
@@ -2403,6 +2416,27 @@ mod tests {
         editor.read_with(cx, |editor, _| assert_eq!(editor.suggestion, None));
         cx.simulate_keystrokes("tab");
         editor.read_with(cx, |editor, _| assert_eq!(editor.text, "Dear Anne\t"));
+    }
+
+    #[gpui::test]
+    fn word_right_accepts_a_suggestion_word_by_word(cx: &mut TestAppContext) {
+        let (editor, cx) = open(cx, "run");
+        editor.update(cx, |editor, cx| {
+            editor.select(3, 3, cx);
+            editor.suggestion = Some((3, " the following command:".into()));
+        });
+        let word = if cfg!(target_os = "macos") { "alt-right" } else { "ctrl-right" };
+        cx.simulate_keystrokes(word);
+        editor.read_with(cx, |editor, _| {
+            assert_eq!((editor.text.as_str(), editor.head), ("run the", 7));
+            assert_eq!(editor.suggestion, Some((7, " following command:".into())));
+        });
+        cx.simulate_keystrokes(&format!("{word} {word}"));
+        editor.read_with(cx, |editor, _| assert_eq!((editor.text.as_str(), &editor.suggestion), ("run the following command:", &None)));
+        // Without a suggestion it moves as before.
+        cx.simulate_keystrokes("home");
+        cx.simulate_keystrokes(word);
+        editor.read_with(cx, |editor, _| assert_eq!(editor.text, "run the following command:"));
     }
 
     #[gpui::test]

@@ -415,6 +415,19 @@ acceptable because the notes are public, but completions may echo them.
   `fri3dl/noted-autocomplete-rows-b`). 750M characters, not 1B: the synthetic notes (122M characters, seen twice) run
   out at ~760M, and past that point the mix would drift to web text only. That is 185,362 rows, 190M tokens
   (57M target tokens), ~8 h per T4 at Stage A's 6,600 tokens/s. `max_hours` 11 saves the model before Kaggle's 12 h limit.
+  *Result (14 Dec 2026):* both runs finished all 5,792 steps. IQ4_XS on the 3,000 held-out cases
+  (`data/out/eval-stageb`):
+
+  | | held-out loss | exact % | saved % (de / en) | silent cases kept silent | judged good, same 500 cases |
+  |---|---|---|---|---|---|
+  | Stage A, 5e-5 | 2.999 | 10.9 | 11.6 (10.7 / 12.6) | 50 % | 84 |
+  | Stage B, 2e-5 | **2.816** | 11.9 | 16.1 (14.0 / 18.2) | 40 % | – |
+  | **Stage B, 5e-5 (shipped)** | 2.851 | **12.9** | **17.2** (16.0 / 18.5) | 39 % | 83 |
+
+  The lower loss of 2e-5 didn't carry over to the task, so 5e-5 ships. Judged quality before filtering is unchanged
+  (Sonnet, 500 sampled cases, 11 calls); the gain is in calibration: the filter separates good from bad far better
+  (§7), so at the same wrong % it shows half again as many good suggestions. Both B models speak more on cases that
+  should stay silent; the filter absorbs most of it.
 
 **Decision:** maximize judged acceptance on the large held-out set (§6), with ties broken by wrong %. Constraints:
 file ≤ 150 MB and p95 ≤ 100 ms per keystroke on this CPU. Then apply the FIM rule in §3 to the winning model.
@@ -498,7 +511,20 @@ judging to agy.
   | 0.5 | 7.4 | 70.3 | 2.2 | 5.2 |
 
   At 0.2 the wrong-% gate (≤ 20) is met with two thirds of the good suggestions kept. `confident()` in
-  `src/complete.rs` holds the weights. Refit after Stage B, since a better model shifts its log-probabilities.
+  `src/complete.rs` holds the weights.
+
+  *Refit for Stage B (14 Dec 2026)* on 492 judged suggestions of lfm-P-B-5e-05 (500 sampled cases): cross-validated AUC
+  0.883 (Stage A: 0.807), the minimum log-probability still carries the weight.
+
+  | Threshold | Shown, % of cases | Accepted, % of shown | Wrong, % of cases | Accepted per 100 cases |
+  |---|---|---|---|---|
+  | none | 98.4 | 16.9 | 81.8 | 16.6 |
+  | 0.1 ("often") | 39.6 | 37.4 | 24.8 | 14.8 |
+  | **0.2 ("sometimes", default)** | 26.0 | 50.8 | 12.8 | 13.2 |
+  | 0.4 ("rarely") | 14.4 | 63.9 | 5.2 | 9.2 |
+
+  At the default, 13.2 good suggestions per 100 pauses instead of Stage A's 8.8, at about the same wrong % (12.8 vs
+  11.7). With 500 cases these are about ±2 points; the threshold is a setting since 13 Dec.
 
 ## 8. Quantization
 

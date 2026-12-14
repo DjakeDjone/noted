@@ -53,8 +53,11 @@ impl Settings {
     fn toggle_autocomplete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         theme::set_autocomplete(!theme::autocomplete());
         self.apply(theme::current_index(), theme::translucent(), theme::captions(), window, cx);
-        if !theme::autocomplete() || complete::downloaded() {
+        if !theme::autocomplete() {
             return;
+        }
+        if complete::downloaded() {
+            return complete::warm();
         }
         let download = complete::download(cx);
         self.watch(download, "autocomplete", cx);
@@ -109,6 +112,13 @@ fn toggle(id: &'static str, name: &'static str, description: impl Into<SharedStr
         .child(switch(on))
 }
 
+/// How sure the model must be to show a suggestion, in percent, with what that gives on held-out notes.
+const THRESHOLDS: [(u32, &str, &str); 3] = [
+    (10, "Often", "At about 2 in 5 pauses, a third of them right"),
+    (20, "Sometimes", "At about 1 in 4 pauses, half of them right"),
+    (40, "Rarely", "At about 1 in 7 pauses, 2 in 3 right"),
+];
+
 fn row(id: impl Into<ElementId>, selected: bool) -> Stateful<Div> {
     div()
         .id(id)
@@ -139,6 +149,21 @@ impl Render for Settings {
                 )
                 .child(option.name)
                 .on_click(cx.listener(move |this, _, window, cx| this.apply(ix, translucent, captions, window, cx)))
+        });
+        let chosen = (theme::threshold() * 100.).round() as u32;
+        let thresholds = THRESHOLDS.map(|(percent, name, description)| {
+            row(("threshold", percent as usize), percent == chosen)
+                .py(px(6.))
+                .child(
+                    div()
+                        .flex_1()
+                        .child(format!("Suggest {}", name.to_lowercase()))
+                        .child(div().text_size(px(12.)).text_color(theme::muted()).child(description)),
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    theme::set_threshold(percent);
+                    this.apply(theme::current_index(), theme::translucent(), theme::captions(), window, cx);
+                }))
         });
         div()
             .absolute()
@@ -202,7 +227,8 @@ impl Render for Settings {
                             theme::autocomplete(),
                         )
                         .on_click(cx.listener(|this, _, window, cx| this.toggle_autocomplete(window, cx))),
-                    ),
+                    )
+                    .when(theme::autocomplete(), |this| this.children(thresholds)),
             )
     }
 }

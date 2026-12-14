@@ -632,6 +632,9 @@ fn main() {
     fonts::application().run(move |cx| {
         fonts::install(cx);
         theme::load();
+        if theme::autocomplete() && complete::downloaded() {
+            complete::warm();
+        }
         commands::bind_keys(cx);
         cx.on_window_closed(|cx| {
             if cx.windows().is_empty() {

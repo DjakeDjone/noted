@@ -28,10 +28,10 @@ use std::{
 };
 
 /// The commit of https://huggingface.co/DjakeDjones/noted-autocomplete-model the code below was written for.
-const REVISION: &str = "1e471640ecc8bce77a0e8df85529e8d4d264733b";
+const REVISION: &str = "17d64792bbab29d9f6840e34c05b567b9082e08d";
 const FILE: &str = "noted-autocomplete-iq4_xs.gguf";
 pub const SIZE: &str = "144 MB";
-const BYTES: u64 = 144_001_408;
+const BYTES: u64 = 144_001_440;
 const CONTEXT: u32 = 2048;
 const MAX_TOKENS: usize = 24;
 const THREADS: i32 = 4;
@@ -90,16 +90,10 @@ static LATEST: AtomicU64 = AtomicU64::new(0);
 /// A suggestion for the caret at the end of `before`, the note up to the caret; `after` is the rest. Resolves to
 /// `None` when the model has nothing good, or when a newer request or `cancel` replaced it.
 pub fn suggest(before: &str, after: &str) -> oneshot::Receiver<Option<String>> {
-    static JOBS: OnceLock<mpsc::Sender<Job>> = OnceLock::new();
-    let jobs = JOBS.get_or_init(|| {
-        let (jobs, inbox) = mpsc::channel();
-        std::thread::Builder::new().name("autocomplete".into()).spawn(move || run(inbox)).ok();
-        jobs
-    });
     let (stable, partial) = prompt(before);
     let (reply, answer) = oneshot::channel();
     // A failed send drops `reply`, so the answer resolves at once.
-    jobs.send(Job {
+    jobs().send(Job {
         stable: stable.into(),
         partial: partial.into(),
         line: before.rsplit('\n').next().unwrap_or_default().into(),
@@ -109,6 +103,20 @@ pub fn suggest(before: &str, after: &str) -> oneshot::Receiver<Option<String>> {
     })
     .ok();
     answer
+}
+
+/// Loads the model in the background, so the first suggestion doesn't wait for it.
+pub fn warm() {
+    jobs();
+}
+
+fn jobs() -> &'static mpsc::Sender<Job> {
+    static JOBS: OnceLock<mpsc::Sender<Job>> = OnceLock::new();
+    JOBS.get_or_init(|| {
+        let (jobs, inbox) = mpsc::channel();
+        std::thread::Builder::new().name("autocomplete".into()).spawn(move || run(inbox)).ok();
+        jobs
+    })
 }
 
 /// Stops the running request, if any.
@@ -139,15 +147,15 @@ fn keep(text: &str, line: &str, below: &[String]) -> Option<String> {
 }
 
 /// The acceptance filter (PLAN.md §7): a logistic regression on the generated tokens' log-probabilities, fitted by
-/// autocomplete/eval/filter.py on the judged held-out suggestions. At 0.2 it shows a quarter of the suggestions, 43 % of
-/// them good (from 16 %), and keeps two thirds of the good ones.
-fn confident(logprobs: &[f32]) -> bool {
+/// autocomplete/eval/filter.py on 492 judged held-out suggestions of the Stage B model. At the default 0.2 it shows a
+/// quarter of them, 51 % good (from 17 %), and keeps four fifths of the good ones; the threshold is a setting.
+fn confident(logprobs: &[f32], threshold: f32) -> bool {
     let Some(&first) = logprobs.first() else { return false };
     let n = logprobs.len() as f32;
     let mean = logprobs.iter().sum::<f32>() / n;
     let min = logprobs.iter().copied().fold(0., f32::min);
-    let z = 0.70979 - 0.433815 * mean + 1.260054 * min + 0.329767 * first - 0.004605 * n;
-    1. / (1. + (-z).exp()) >= 0.2
+    let z = 1.465087 - 0.060208 * mean + 1.453136 * min + 0.343088 * first - 0.027941 * n;
+    1. / (1. + (-z).exp()) >= threshold
 }
 
 fn run(inbox: mpsc::Receiver<Job>) {
@@ -261,7 +269,7 @@ impl Engine<'_> {
             ix = self.feed(&[token], 1, pos)?;
             pos += 1;
         }
-        if !confident(&logprobs) {
+        if !confident(&logprobs, crate::theme::threshold()) {
             return None;
         }
         // A character cut off by the token limit.
@@ -304,9 +312,12 @@ mod tests {
 
     #[test]
     fn shows_only_confident_suggestions() {
-        assert!(confident(&[-0.01, -0.2, -0.05]));
-        assert!(!confident(&[-0.01, -3.5, -0.05]));
-        assert!(!confident(&[]));
+        assert!(confident(&[-0.01, -0.2, -0.05], 0.2));
+        assert!(!confident(&[-0.01, -3.5, -0.05], 0.2));
+        // About 0.16: shown when suggesting often, not by default.
+        assert!(confident(&[-1.0, -2.0, -0.5], 0.1));
+        assert!(!confident(&[-1.0, -2.0, -0.5], 0.2));
+        assert!(!confident(&[], 0.1));
     }
 
     #[test]
