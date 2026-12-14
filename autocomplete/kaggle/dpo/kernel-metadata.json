@@ -1,0 +1,16 @@
+{
+  "id": "fri3dl/noted-autocomplete-stage-c",
+  "title": "Noted Autocomplete Stage C",
+  "code_file": "dpo.py",
+  "language": "python",
+  "kernel_type": "script",
+  "is_private": true,
+  "enable_gpu": true,
+  "enable_tpu": false,
+  "enable_internet": true,
+  "dataset_sources": ["fri3dl/noted-autocomplete-dpo"],
+  "kernel_sources": [],
+  "competition_sources": [],
+  "model_sources": [],
+  "machine_shape": "NvidiaTeslaT4"
+}

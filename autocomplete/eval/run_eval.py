@@ -36,12 +36,16 @@ def score(out, case):
 
 def complete(server, prompt, max_tokens, probs=False):
     body = json.dumps({"prompt": prompt, "n_predict": max_tokens, "temperature": 0, "stop": ["\n"],
-                       "cache_prompt": False, "n_probs": 1 if probs else 0}).encode()
+                       "cache_prompt": False, "n_probs": 2 if probs else 0}).encode()
     request = urllib.request.Request(server + "/completion", body, {"Content-Type": "application/json"})
     start = time.perf_counter()
     with urllib.request.urlopen(request, timeout=60) as response:
         reply = json.load(response)
-    logprobs = [p["logprob"] for p in reply.get("completion_probabilities", [])]
+    steps = reply.get("completion_probabilities", [])
+    # Each token, its log-probability and the best other token's, for the filter's margin and the cut (filter.py).
+    logprobs = {"logprobs": [p["logprob"] for p in steps], "tokens": [p["token"] for p in steps],
+                "seconds": [max((t["logprob"] for t in p.get("top_logprobs", []) if t["id"] != p["id"]), default=-99.0)
+                            for p in steps]}
     return reply["content"], (time.perf_counter() - start) * 1000, reply.get("timings", {}), logprobs
 
 
@@ -85,7 +89,7 @@ def main():
         if timings:
             engine.append(timings.get("prompt_ms", 0) + timings.get("predicted_ms", 0))
         rows.append({"id": case["id"], "category": case["category"], "output": out, "ok": ok, "wrong": wrong, "saved": saved}
-                    | ({"logprobs": logprobs} if args.probs else {}))
+                    | (logprobs if args.probs else {}))
         print(f"{'ok ' if ok else 'BAD' if wrong else ' - '} {case['id']:<20} {out!r}")
 
     def line(name, results):

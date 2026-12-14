@@ -429,6 +429,25 @@ acceptable because the notes are public, but completions may echo them.
   (§7), so at the same wrong % it shows half again as many good suggestions. Both B models speak more on cases that
   should stay silent; the filter absorbs most of it.
 
+- **Stage C, DPO on the judge's verdicts (14 Dec 2026), not shipped.** `data/make_pairs.py` turns the cached Sonnet
+  verdicts into 2,162 pairs from the even-crc32 half of the held-out documents: an accepted suggestion against a
+  rejected one for the same case, and for silent cases stopping at once against a suggestion. `kaggle/dpo/dpo.py`
+  (kernel fri3dl/noted-autocomplete-stage-c, about an hour on 2×T4) trains Stage B 5e-5 for 2 epochs, β 0.1, at two
+  learning rates; on held-back pairs it then prefers the accepted suggestion 76 % of the time. Measured on the odd half
+  it never saw (`data/out/eval-stagec`, 1,476 cases; 246 of the judged sample, 4 more Sonnet calls):
+
+  | | exact % | saved % | silent kept silent | judged good of 246 | hand cases ok % | mean length |
+  |---|---|---|---|---|---|---|
+  | Stage B 5e-5 | 9.3 | 16.7 | 40 % | 38 | 39.1 | 48 chars |
+  | **C, 1e-6** | **10.4** | **17.0** | 66 % | **45** | 37.7 | 31 chars |
+  | C, 3e-6 | 10.1 | 16.3 | **92 %** | – | 31.9 | 23 chars |
+
+  Unfiltered, C 1e-6 is better: a sixth more good suggestions and far fewer where nothing belongs. But after each
+  model's own cross-validated filter, on those 246 cases plus 154 silent ones, they tie: at 0.2, 7.2 good and 11.0
+  wrong per 100 for C against 7.0 and 8.0 for B (±1.5). The filter already removed what DPO teaches, and DPO makes
+  suggestions shorter (3e-6 most), so it isn't worth a new download. Worth retrying once `feedback.jsonl` (§7) gives
+  real presses to train on.
+
 **Decision:** maximize judged acceptance on the large held-out set (§6), with ties broken by wrong %. Constraints:
 file ≤ 150 MB and p95 ≤ 100 ms per keystroke on this CPU. Then apply the FIM rule in §3 to the winning model.
 
@@ -525,6 +544,34 @@ judging to agy.
 
   At the default, 13.2 good suggestions per 100 pauses instead of Stage A's 8.8, at about the same wrong % (12.8 vs
   11.7). With 500 cases these are about ±2 points; the threshold is a setting since 13 Dec.
+
+  *Tried and dropped (14 Dec 2026)*, on the same 500 cases. `run_eval.py --probs` now records each token and the best
+  other token's log-probability; 506 trimmed suggestions were judged (13 Sonnet calls). Good suggestions per 100 cases,
+  and characters they type per case, at the threshold where wrong ones stay at most 5 / 10 / 13 per 100:
+
+  | Variant | AUC | Good at ≤5 | Good at ≤10 | Good at ≤13 (chars) |
+  |---|---|---|---|---|
+  | Shipped filter | 0.883 | 9.0 | 12.8 | 13.2 (1.3) |
+  | + margin to the runner-up token | 0.884 | 9.2 | 12.4 | 13.6 (1.4) |
+  | + where the caret is (line start, after `.`, list, heading, mid-word) | 0.879 | 9.2 | 11.2 | 12.0 (1.0) |
+  | Cut before the first token under −3 | 0.893 | 10.4 | 13.4 | 14.0 (1.3) |
+  | Cut before the first token less than 1.0 ahead of the runner-up | 0.756 | 13.6 | 17.4 | 19.4 (1.0) |
+
+  The extra clues add nothing; the minimum log-probability already says it. Cutting gives more good suggestions, but
+  shorter ones, so no more typed characters, and Ctrl+Right already takes the right start of a long one. The −3 cut
+  is within the ±2 points of noise. None shipped.
+
+  Suggesting mid-line, prefix-only, cut where the model's line reaches the first word after the caret: of 372
+  held-out mid-line cases, 57 gave a suggestion and 12 of those were exactly right, before any filter. At ~20 % right it
+  would show far more wrong than right; it needs the suffix (FIM), so not built.
+
+  *Learning from your presses (14 Dec 2026):* while the "Learn from what I take" setting is on (the default), each
+  shown suggestion goes to `feedback.jsonl` beside the model: the text the model read, the suggestion, its four filter
+  numbers and whether it was taken (Tab, Ctrl+Right, typed out) or dropped; the text is there to train a later model
+  on. Off, nothing is kept and the shipped weights are used. When the model loads,
+  `refit()` fits the filter to them, pulled towards the shipped weights by a prior worth about a hundred presses, so it
+  adapts after a few weeks and not to a handful. Only shown suggestions are logged, so it learns where the threshold
+  lets it see.
 
 ## 8. Quantization
 
