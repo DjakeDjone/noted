@@ -40,7 +40,7 @@ const WHEEL_LINE: f32 = 20.;
 const WHEEL_GLIDE: Duration = Duration::from_millis(120);
 /// How far back touchpad movement counts towards a fling's speed.
 const SWIPE_SAMPLE: Duration = Duration::from_millis(60);
-/// gpui doesn't report fingers lifting off the touchpad, so a pause this long stands in for it.
+/// When the compositor doesn't report fingers lifting off the touchpad, a pause this long stands in for it.
 const SWIPE_PAUSE: Duration = Duration::from_millis(40);
 /// Time for a fling to lose about two thirds of its speed.
 const FRICTION: f32 = 0.325;
@@ -1821,6 +1821,13 @@ impl Editor {
                 self.start_coast(Coast::Glide { from, to, start: Instant::now(), duration: WHEEL_GLIDE, follow_caret: false });
             }
             ScrollDelta::Pixels(delta) => {
+                // Hyprland marks fingers lifting with a movement of zero, so fling right away.
+                if delta == Point::default() {
+                    self.swipe_end = None;
+                    self.fling(cx);
+                    cx.notify();
+                    return;
+                }
                 self.coast = None;
                 let now = Instant::now();
                 self.swipe.retain(|(at, _)| now - *at < SWIPE_SAMPLE);
@@ -1864,7 +1871,8 @@ impl Editor {
         let moved: f32 = swipe[1..].iter().map(|(_, delta)| f32::from(*delta)).sum();
         let velocity = (-moved / span).clamp(-8000., 8000.);
         if velocity.abs() > 100. {
-            self.start_coast(Coast::Fling { velocity, last: Instant::now() });
+            // Timed from the last movement, so the first frame catches up on the time since.
+            self.start_coast(Coast::Fling { velocity, last: *end });
             cx.notify();
         }
     }
@@ -2973,7 +2981,16 @@ mod tests {
         assert_eq!(lifted, px(240.));
         cx.executor().advance_clock(super::SWIPE_PAUSE);
         cx.run_until_parked();
-        assert!(settle(cx) > lifted + px(100.), "it flung on");
+        let flung = settle(cx);
+        assert!(flung > lifted + px(100.), "it flung on");
+        // A zero movement means the fingers lifted, so the fling starts without waiting.
+        for _ in 0..6 {
+            scroll(ScrollDelta::Pixels(point(px(0.), px(-30.))), cx);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        scroll(ScrollDelta::Pixels(point(px(0.), px(0.))), cx);
+        assert!(editor.read_with(cx, |editor, _| matches!(editor.coast, Some(super::Coast::Fling { .. }))));
+        assert!(settle(cx) > flung + px(280.), "it flung on");
     }
 
     #[gpui::test]
