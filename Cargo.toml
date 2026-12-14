@@ -16,6 +16,9 @@ libc = ">=0.2.182, <0.2.190"
 futures = "0.3"
 # Runs the autocomplete model (src/complete.rs); builds llama.cpp, so it needs cmake.
 llama-cpp-2 = "0.1.161"
+# Draws ```mermaid blocks (src/diagram.rs); resvg already comes with gpui, which keeps its own renderer private.
+mermaid-rs-renderer = { version = "0.3.1", default-features = false }
+resvg = { version = "0.45", default-features = false, features = ["text", "system-fonts"] }
 
 [build-dependencies]
 # Checks the downloaded captioning engine; already in the dependency tree.

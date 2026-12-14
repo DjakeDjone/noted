@@ -59,6 +59,8 @@ pub struct Line {
     /// The list marker on this line and its source offset.
     pub marker: Option<(Marker, usize)>,
     pub images: Vec<Image>,
+    /// Source of the closed ```` ```mermaid ```` block this line closes, drawn beneath it.
+    pub diagram: Option<String>,
     spans: Vec<(Range<usize>, Style)>,
     hides: Vec<Hide>,
 }
@@ -244,6 +246,7 @@ pub fn plain(src: &str) -> Doc {
             indent: 0,
             marker: None,
             images: Vec::new(),
+            diagram: None,
             spans: Vec::new(),
             hides: Vec::new(),
         };
@@ -499,6 +502,10 @@ impl Builder<'_> {
         let closed = last > first && bar >= 3;
         if closed {
             self.hide(closing.start + text.len() - bar..closing.end, reveal, "");
+            if lang == "mermaid" {
+                let body = self.src[self.doc.lines[first].end + 1..closing.start].trim_end();
+                self.doc.lines[last].diagram = (!body.trim().is_empty()).then(|| body.to_string());
+            }
         }
         let src = self.src;
         let mut in_comment = false;
@@ -864,6 +871,16 @@ mod tests {
     }
 
     #[test]
+    fn closed_mermaid_blocks_carry_their_diagram() {
+        let diagram = |src| parse(src).lines.iter().find_map(|line| line.diagram.clone());
+        assert_eq!(diagram("```mermaid\ngraph TD\n  A-->B\n```\nx"), Some("graph TD\n  A-->B".into()));
+        assert_eq!(parse("```mermaid\ngraph TD\n```").lines[2].diagram.as_deref(), Some("graph TD"));
+        assert_eq!(diagram("```mermaid\ngraph TD\n"), None);
+        assert_eq!(diagram("```mermaid\n```"), None);
+        assert_eq!(diagram("```js\nx\n```"), None);
+    }
+
+    #[test]
     fn headings_rules_and_code_reveal_as_blocks() {
         let src = "# T\n---\n```rs\nlet *a*;\n```\nx";
         assert_eq!(shown(src, None), ["T", "", "rs", "let *a*;", "", "x"]);
@@ -924,7 +941,7 @@ mod tests {
     fn updates_match_a_full_parse() {
         let src = "# Title\n\nSome *text* with [a](b) and https://x.org.\nMore text\n===\n\n- item one\n\
                    - [ ] task `code`\n\n    indented\n\nfirst para\n\n1. first\n\n2. second\n\nafter\n\n> quote\n\
-                   > more\n\nnext\n\n```rs\nlet a = 1;\n\nb\n```\n\nc\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n\
+                   > more\n\nnext\n\n```rs\nlet a = 1;\n\nb\n```\n\n```mermaid\ngraph TD\nA-->B\n```\n\nc\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n\
                    Last para ![img|20](i.png) é🙂\n\nTail line\nEnd\n---\n\nz";
         let same = |updated: &Doc, src: &str| {
             let full = parse(src);

@@ -1,5 +1,6 @@
 use crate::{
     caption, complete,
+    diagram::{self, Diagram, Drawn, Shake},
     fonts,
     markdown::{self, Block, Display, Doc, Line, Marker},
     syntax::Token,
@@ -12,6 +13,7 @@ use std::{
     io::Write,
     ops::Range,
     path::PathBuf,
+    sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use unicode_segmentation::UnicodeSegmentation;
@@ -185,6 +187,16 @@ enum Coast {
     Fling { velocity: f32, last: Instant },
 }
 
+/// A flowchart's box being dragged.
+struct Shaking {
+    line: usize,
+    /// Where the mouse went down, and where the box was then, in diagram units.
+    from: Point<Pixels>,
+    start: Point<f32>,
+    scale: f32,
+    moved: bool,
+}
+
 /// An image being resized by its handle.
 struct Resize {
     line: usize,
@@ -211,6 +223,11 @@ pub struct Editor {
     merge: bool,
     drag: Option<Drag>,
     resize: Option<Resize>,
+    /// The last diagram drawn under each line, shown while a changed one renders or doesn't parse.
+    diagrams: HashMap<usize, Drawn>,
+    /// The springs of each flowchart, by the line it's drawn under.
+    shakes: HashMap<usize, Shake>,
+    shaking: Option<Shaking>,
     over_link: bool,
     autoscroll: bool,
     coast: Option<Coast>,
@@ -326,6 +343,9 @@ impl Editor {
             merge: false,
             drag: None,
             resize: None,
+            diagrams: HashMap::new(),
+            shakes: HashMap::new(),
+            shaking: None,
             over_link: false,
             autoscroll: false,
             coast: None,
@@ -401,6 +421,7 @@ impl Editor {
         self.goal_x = None;
         self.drag = None;
         self.resize = None;
+        (self.shaking, self.shakes, self.diagrams) = (None, HashMap::new(), HashMap::new());
         self.autoscroll = false;
         self.coast = None;
         self.flash = None;
@@ -1401,6 +1422,15 @@ impl Editor {
     }
 
     fn mouse_move(&mut self, event: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(shaking) = &mut self.shaking {
+            let moved = event.position - shaking.from;
+            shaking.moved |= moved.x.abs() + moved.y.abs() > px(3.);
+            let to = shaking.start + point(f32::from(moved.x), f32::from(moved.y)) * (1. / shaking.scale);
+            if let Some(shake) = self.shakes.get_mut(&shaking.line) {
+                shake.drag_to(to);
+            }
+            return cx.notify();
+        }
         let column = self.column(window);
         if let Some(resize) = &mut self.resize {
             resize.width = (event.position.x - resize.from).clamp(px(32.), column);
@@ -1440,6 +1470,21 @@ impl Editor {
     }
 
     fn mouse_up(&mut self, event: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(shaking) = self.shaking.take() {
+            let Some(shake) = self.shakes.get_mut(&shaking.line) else { return };
+            shake.release();
+            let layout = shake.layout();
+            let Some((first, last)) = self.diagram_block(shaking.line) else { return };
+            if shaking.moved {
+                return self.save_layout(first, last, &layout, cx);
+            }
+            // Clicking a box of a diagram whose source is hidden shows the source.
+            if self.collapsed(first, last) {
+                let at = self.doc.lines[(first + 1).min(last)].start;
+                self.select(at, at, cx);
+            }
+            return cx.notify();
+        }
         if self.thumb_drag.take().is_some() {
             self.list.scrollbar_drag_ended();
             return cx.notify();
@@ -1807,10 +1852,131 @@ impl Editor {
         )
     }
 
+    /// Writes where a diagram's boxes were moved into its `%% layout:` line, as one undo step.
+    fn save_layout(&mut self, first: usize, last: usize, layout: &str, cx: &mut Context<Self>) {
+        let lines = &self.doc.lines;
+        let existing = (first + 1..last).find(|ix| diagram::is_layout(&self.text[lines[*ix].start..lines[*ix].end]));
+        let (range, new) = match (existing, layout.is_empty()) {
+            (Some(ix), false) => (lines[ix].start..lines[ix].end, layout.to_string()),
+            (Some(ix), true) => (lines[ix].start..lines[ix + 1].start, String::new()),
+            (None, false) => (lines[last].start..lines[last].start, format!("{layout}\n")),
+            (None, true) => return cx.notify(),
+        };
+        let added = new.matches('\n').count() as isize - self.text[range.clone()].matches('\n').count() as isize;
+        let moved = |offset: usize| match offset {
+            _ if offset <= range.start => offset,
+            _ => (offset + new.len()).saturating_sub(range.len()).max(range.start),
+        };
+        let (selection, reveal) = ((moved(self.anchor), moved(self.head)), self.reveal.clone());
+        self.step(range, &new, selection, cx);
+        (self.reveal, self.autoscroll) = (reveal, false);
+        // The diagram is now drawn under another line: keep its motion and picture there.
+        let to = last.saturating_add_signed(added);
+        if let Some(shake) = self.shakes.remove(&last) {
+            self.shakes.insert(to, shake);
+        }
+        if let Some(drawn) = self.diagrams.remove(&last) {
+            self.diagrams.insert(to, drawn);
+        }
+    }
+
+    /// The first and last line of the ```` ```mermaid ```` block that line `ix` is in.
+    fn diagram_block(&self, ix: usize) -> Option<(usize, usize)> {
+        let lines = &self.doc.lines;
+        let code = |ix: &usize| matches!(lines[*ix].block, Block::Code { .. });
+        let last = (ix..lines.len()).take_while(code).find(|ix| matches!(lines[*ix].block, Block::Code { last: true, .. }))?;
+        lines[last].diagram.as_ref()?;
+        let first = (0..=ix).rev().take_while(code).find(|ix| matches!(lines[*ix].block, Block::Code { first: true, .. }))?;
+        Some((first, last))
+    }
+
+    /// Whether a diagram's source is hidden: the selection is elsewhere.
+    fn collapsed(&self, first: usize, last: usize) -> bool {
+        let block = self.doc.lines[first].start..=self.doc.lines[last].end;
+        !self.reveal.as_ref().is_some_and(|reveal| reveal.start <= *block.end() && reveal.end >= *block.start())
+    }
+
+    /// The diagram drawn under line `last`, and whether it's drawn from the current source.
+    fn drawn(&mut self, last: usize, window: &mut Window, cx: &mut Context<Self>) -> (Option<Drawn>, bool) {
+        let Some(src) = self.doc.lines[last].diagram.clone() else { return (None, false) };
+        match window.use_asset::<Diagram>(&(src, diagram::palette()), cx) {
+            Some(Some(drawn)) => {
+                self.diagrams.insert(last, drawn.clone());
+                (Some(drawn), true)
+            }
+            Some(None) => (self.diagrams.get(&last).cloned(), false),
+            // Still drawing a changed source: show the previous picture as if current, so nothing jumps.
+            None => {
+                let previous = self.diagrams.get(&last).cloned();
+                let shown = previous.is_some();
+                (previous, shown)
+            }
+        }
+    }
+
+    fn render_diagram(&mut self, last: usize, drawn: Drawn, room: Pixels, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let shown = match drawn {
+            Drawn::Picture(image, natural) => {
+                let scale = theme::zoom().min(f32::from(room) / natural.width);
+                img(image).w(gpui::px(natural.width * scale)).h(gpui::px(natural.height * scale)).into_any_element()
+            }
+            Drawn::Graph(graph) => {
+                let shake = match self.shakes.remove(&last) {
+                    Some(shake) if Arc::ptr_eq(&shake.graph, &graph) => shake,
+                    Some(shake) => {
+                        self.shaking.take_if(|shaking| shaking.line == last);
+                        shake.redrawn(graph.clone())
+                    }
+                    None => Shake::new(graph.clone()),
+                };
+                let shake = self.shakes.entry(last).or_insert(shake);
+                // Only diagrams on screen animate, and only until they settle.
+                if shake.step() {
+                    window.request_animation_frame();
+                }
+                let scale = theme::zoom().min(f32::from(room) / shake.frame().size.width);
+                let grab = |node: usize| -> Box<dyn Fn(&MouseDownEvent, &mut Window, &mut App)> {
+                    Box::new(cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        window.focus(&this.focus);
+                        let Some(shake) = this.shakes.get_mut(&last) else { return };
+                        shake.hold(node);
+                        let start = shake.offset(node);
+                        this.shaking = Some(Shaking { line: last, from: event.position, start, scale, moved: false });
+                        cx.notify();
+                    }))
+                };
+                shake.render(scale, grab).into_any_element()
+            }
+        };
+        // Centered on the column even when wider than it.
+        div().w_full().py(px(12.)).flex().justify_center().child(div().flex_none().child(shown))
+    }
+
     fn render_line(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let column = self.column(window);
+        let mut diagram = None;
+        if let Some((first, last)) = self.diagram_block(ix) {
+            let (drawn, current) = self.drawn(last, window, cx);
+            let collapsed = current && self.collapsed(first, last);
+            if collapsed && ix != last {
+                return div().into_any_element();
+            }
+            // Wide diagrams may leave the text column, so their text stays readable.
+            let room = (window.viewport_size().width - px(self.inset) - px(GUTTER) * 2.).max(column);
+            diagram = drawn.filter(|_| ix == last).map(|drawn| self.render_diagram(last, drawn, room, window, cx));
+            if collapsed {
+                return div()
+                    .w_full()
+                    .flex()
+                    .justify_center()
+                    .when(ix + 1 == self.doc.lines.len() && self.field.is_none(), |this| this.pb(px(BOTTOM)))
+                    .child(div().w(column).flex_none().children(diagram))
+                    .into_any_element();
+            }
+        }
         let shaped = self.shape(ix, window);
         let line = &self.doc.lines[ix];
-        let column = self.column(window);
         let height = shaped.height;
         let selection = self.selection();
         let focused = self.focus.is_focused(window);
@@ -1960,7 +2126,6 @@ impl Editor {
                 )
             })
             .collect();
-
         let block = line.block;
         let quotes = line.quotes;
         let hidden_rule = block == Block::Rule && shaped.display.text.is_empty();
@@ -2069,6 +2234,7 @@ impl Editor {
                     .child(painting.w_full().h(height))
                     .children(marker)
                     .children(images)
+                    .children(diagram)
                     .children(placeholder),
             )
             .into_any_element()
