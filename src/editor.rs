@@ -3,8 +3,9 @@ mod viewport;
 use crate::{
     caption, complete,
     diagram::{self, Diagram, Drawn, Shake},
-    fonts,
+    fonts, grammar,
     markdown::{self, Block, Display, Doc, Line, Marker},
+    script::Language,
     syntax::Token,
     theme::{self, px},
 };
@@ -53,7 +54,7 @@ pub const TEXT: &str = "Note || Field";
 
 actions!(
     editor,
-    [Backspace, Delete, DeleteWord, DeleteNextWord, Newline, Indent, Outdent, SelectAll, Cut, Copy, Paste, Undo, Redo, InsertLink, InsertImage, ToggleTask, DuplicateLines, DeleteLines, Dismiss]
+    [Backspace, Delete, DeleteWord, DeleteNextWord, Newline, Indent, Outdent, SelectAll, Cut, Copy, Paste, Undo, Redo, InsertLink, InsertImage, ToggleTask, DuplicateLines, DeleteLines, Dismiss, IgnoreWord]
 );
 
 #[derive(Clone, Copy, PartialEq)]
@@ -85,6 +86,11 @@ pub struct Move {
 #[derive(Clone, PartialEq, Action)]
 #[action(namespace = editor, no_json)]
 pub struct Format(pub &'static str);
+
+/// Puts the `n`th fix in place of the mistake at the caret.
+#[derive(Clone, PartialEq, Action)]
+#[action(namespace = editor, no_json)]
+pub struct Fix(pub usize);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Kind {
@@ -147,6 +153,10 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("tab", Indent, Some(NOTE)),
         KeyBinding::new("shift-tab", Outdent, Some(NOTE)),
         KeyBinding::new("escape", Dismiss, Some(NOTE)),
+        KeyBinding::new("alt-1", Fix(0), Some(NOTE)),
+        KeyBinding::new("alt-2", Fix(1), Some(NOTE)),
+        KeyBinding::new("alt-3", Fix(2), Some(NOTE)),
+        KeyBinding::new("alt-i", IgnoreWord, Some(NOTE)),
     ]);
 }
 
@@ -154,6 +164,14 @@ pub enum EditorEvent {
     Changed,
     OpenLink { target: String, wiki: bool },
     Failed(String),
+}
+
+struct Picker {
+    /// Where the `:name` starts.
+    start: usize,
+    /// Each emoji with the name it matched.
+    emojis: Vec<(&'static str, &'static str)>,
+    selected: usize,
 }
 
 struct Edit {
@@ -278,8 +296,18 @@ pub struct Editor {
     histories: HashMap<PathBuf, History>,
     /// Grey text the model suggests after the caret, and where it goes. Tab accepts it.
     suggestion: Option<(usize, String)>,
+    /// The emoji list under a `:name` being typed.
+    picker: Option<Picker>,
     /// The pending suggestion; replacing it drops the old one.
     suggesting: Task<()>,
+    /// Grammar and spelling mistakes, sorted, drawn with a wavy underline.
+    mistakes: Vec<grammar::Mistake>,
+    /// The pending grammar check; replacing it drops the old one.
+    checking: Task<()>,
+    /// Hides the mistake at the caret and its fixes, after typing or Escape, until the caret moves.
+    quiet: bool,
+    /// The pending lookup of fixes for the misspelled word at the caret.
+    looking_up: Task<()>,
 }
 
 /// One line of the document, laid out. Positions are relative to the top left of the line.
@@ -385,7 +413,12 @@ impl Editor {
             path: PathBuf::new(),
             histories: HashMap::new(),
             suggestion: None,
+            picker: None,
             suggesting: Task::ready(()),
+            mistakes: Vec::new(),
+            checking: Task::ready(()),
+            quiet: false,
+            looking_up: Task::ready(()),
         }
     }
 
@@ -458,6 +491,8 @@ impl Editor {
         self.flash = None;
         self.restart_blink(cx);
         self.merge = false;
+        self.mistakes.clear();
+        self.check_grammar(cx);
         if let Some(text) = changed {
             self.reload(text, cx);
         }
@@ -518,6 +553,9 @@ impl Editor {
         }
         self.suggesting = Task::ready(());
         complete::cancel();
+        self.picker = None;
+        self.quiet = false;
+        self.look_up_fixes(cx);
         if self.drag.is_none() {
             self.reveal = Some(self.selection());
         }
@@ -550,9 +588,151 @@ impl Editor {
         });
     }
 
+    /// Underlines mistakes after a 300 ms pause in typing. Only paragraphs that changed are linted again.
+    fn check_grammar(&mut self, cx: &mut Context<Self>) {
+        if self.field.is_some() {
+            return;
+        }
+        // Each edit drops this task, so its answer is for the text as it is.
+        self.checking = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(300)).await;
+            let Ok(paragraphs) = this.update(cx, |this, _| this.paragraphs()) else { return };
+            let found = cx.background_executor().spawn(async move { grammar::check(&paragraphs) }).await;
+            this.update(cx, |this, cx| {
+                this.mistakes = found;
+                this.look_up_fixes(cx);
+                cx.notify();
+            })
+            .ok();
+        });
+    }
+
+    /// The mistake the caret is in, unless typing or Escape hid it.
+    fn caret_mistake(&self) -> Option<&grammar::Mistake> {
+        let at = self.head;
+        let mistake = self.mistakes.iter().find(|mistake| mistake.range.start <= at && at <= mistake.range.end);
+        mistake.filter(|_| !self.quiet && self.anchor == at && self.picker.is_none())
+    }
+
+    /// Finds fixes in the background for a misspelled word at the caret that has none yet.
+    fn look_up_fixes(&mut self, cx: &mut Context<Self>) {
+        let Some(mistake) = self.caret_mistake().filter(|mistake| mistake.fixes.is_none()) else { return };
+        let (range, word) = (mistake.range.clone(), self.text[mistake.range.clone()].to_string());
+        self.looking_up = cx.spawn(async move |this, cx| {
+            let fixes = cx.background_executor().spawn(async move { grammar::spell(&word) }).await;
+            this.update(cx, |this, cx| {
+                // Checks and edits move mistakes, so it goes to the one still there.
+                if let Some(mistake) = this.mistakes.iter_mut().find(|mistake| mistake.range == range && mistake.fixes.is_none()) {
+                    mistake.fixes = Some(fixes);
+                    cx.notify();
+                }
+            })
+            .ok();
+        });
+    }
+
+    fn fix(&mut self, action: &Fix, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(mistake) = self.caret_mistake() else { return cx.propagate() };
+        let Some(fix) = mistake.fixes.as_ref().and_then(|fixes| fixes.get(action.0)) else { return cx.propagate() };
+        let (range, fix) = (mistake.range.clone(), fix.clone());
+        let end = range.start + fix.len();
+        self.step(range, &fix, (end, end), cx);
+    }
+
+    /// Stops marking the misspelled word at the caret, here and everywhere after.
+    fn ignore_word(&mut self, _: &IgnoreWord, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(mistake) = self.caret_mistake().filter(|mistake| mistake.spelling()) else { return cx.propagate() };
+        let word = self.text[mistake.range.clone()].to_string();
+        if let Err(error) = grammar::ignore(&word) {
+            cx.emit(EditorEvent::Failed(format!("Can't save the ignored word: {error}")));
+        }
+        let text = &self.text;
+        self.mistakes.retain(|mistake| !(mistake.spelling() && grammar::ignored(&text[mistake.range.clone()])));
+        cx.notify();
+    }
+
+    /// What's wrong at the caret and up to three fixes, below the caret like the emoji picker.
+    fn render_fixes(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let (mistake, caret) = (self.caret_mistake().filter(|_| self.active)?, self.caret_bounds?);
+        let fixes = mistake.fixes.as_deref().unwrap_or_default().iter().take(3).enumerate().map(|(ix, fix)| {
+            div()
+                .id(ix)
+                .flex()
+                .justify_between()
+                .gap(px(16.))
+                .px(px(8.))
+                .rounded(px(5.))
+                .text_color(theme::heading())
+                .hover(|style| style.bg(theme::raised()))
+                .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.fix(&Fix(ix), window, cx);
+                }))
+                .child(if fix.is_empty() { "(remove)".to_string() } else { fix.clone() })
+                .child(div().text_color(theme::muted()).child(format!("Alt+{}", ix + 1)))
+        });
+        let about = div()
+            .px(px(8.))
+            .pb(px(4.))
+            .child(div().text_color(theme::text()).child(mistake.message.clone()))
+            .child(div().text_size(px(12.)).text_color(theme::muted()).child(mistake.rule.clone()))
+            .when(mistake.fixes.is_none(), |this| this.child(div().text_color(theme::muted()).child("Looking for fixes…")));
+        let ignore = mistake.spelling().then(|| {
+            div()
+                .id("ignore")
+                .flex()
+                .justify_between()
+                .gap(px(16.))
+                .px(px(8.))
+                .rounded(px(5.))
+                .text_color(theme::muted())
+                .hover(|style| style.bg(theme::raised()))
+                .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.ignore_word(&IgnoreWord, window, cx);
+                }))
+                .child("Ignore word")
+                .child("Alt+I")
+        });
+        let popup = div()
+            .occlude()
+            .min_w(px(180.))
+            .max_w(px(360.))
+            .p(px(4.))
+            .text_size(px(14.))
+            .line_height(px(22.))
+            .rounded(px(8.))
+            .border_1()
+            .border_color(theme::outline())
+            .bg(theme::surface())
+            .shadow_lg()
+            .child(about)
+            .children(fixes)
+            .children(ignore);
+        Some(deferred(anchored().position(caret.bottom_left() + point(px(0.), px(4.))).snap_to_window_with_margin(px(8.)).child(popup)))
+    }
+
+    /// Runs of text lines between blank lines and code blocks, with the offset where each starts.
+    fn paragraphs(&self) -> Vec<(usize, String)> {
+        let prose = |line: &Line| {
+            !matches!(line.block, Block::Code { .. }) && !self.text[line.start..line.end].trim().is_empty()
+        };
+        self.doc
+            .lines
+            .chunk_by(|a, b| prose(a) == prose(b))
+            .filter(|lines| prose(&lines[0]))
+            .map(|lines| (lines[0].start, self.text[lines[0].start..lines[lines.len() - 1].end].to_string()))
+            .collect()
+    }
+
     fn dismiss(&mut self, _: &Dismiss, _: &mut Window, cx: &mut Context<Self>) {
-        if self.suggestion.take().is_some() {
+        if self.picker.take().is_some() {
+            cx.notify();
+        } else if self.suggestion.take().is_some() {
             complete::outcome(false);
+            cx.notify();
+        } else if self.caret_mistake().is_some() {
+            self.quiet = true;
             cx.notify();
         } else {
             cx.propagate();
@@ -577,6 +757,13 @@ impl Editor {
     }
 
     fn on_move(&mut self, action: &Move, window: &mut Window, cx: &mut Context<Self>) {
+        let vertical = matches!(action.motion, Motion::Up | Motion::Down);
+        if let Some(picker) = self.picker.as_mut().filter(|_| vertical && !action.select) {
+            let count = picker.emojis.len();
+            let step = if action.motion == Motion::Up { count - 1 } else { 1 };
+            picker.selected = (picker.selected + step) % count;
+            return cx.notify();
+        }
         // The next word of a suggestion is accepted like Tab accepts all of it.
         if action.motion == Motion::WordRight
             && !action.select
@@ -812,6 +999,14 @@ impl Editor {
                 self.script_run = Some(run);
             }
         }
+        // Until the recheck, underlines after the edit move with the text, and the ones it touched go.
+        let moved = new.len() as isize - range.len() as isize;
+        self.mistakes.retain(|mistake| mistake.range.end < range.start || mistake.range.start > range.end);
+        for mistake in self.mistakes.iter_mut().filter(|mistake| mistake.range.start > range.end) {
+            let at = &mut mistake.range;
+            *at = at.start.wrapping_add_signed(moved)..at.end.wrapping_add_signed(moved);
+        }
+        self.check_grammar(cx);
         let added = new.matches('\n').count();
         if last > first || added > 0 {
             self.list.splice(first + 1, last + 1, added);
@@ -828,7 +1023,95 @@ impl Editor {
         let merge = self.merge;
         self.select(self.clamp(selection.0), self.clamp(selection.1), cx);
         self.merge = merge;
+        self.quiet = true;
         cx.emit(EditorEvent::Changed);
+    }
+
+    /// Whether text at `offset` is prose, where `:name:` turns into an emoji: not a field or a code block.
+    fn prose(&self, offset: usize) -> bool {
+        // shortcut: inline `code` still converts, check the line's tokens if that bites.
+        self.field.is_none() && !matches!(self.doc.lines[self.doc.line_at(offset)].block, Block::Code { .. })
+    }
+
+    /// Turns a `:name:` that ends at the caret into its emoji, as an undo step of its own.
+    fn emojify(&mut self, cx: &mut Context<Self>) {
+        let at = self.head;
+        let Some(before) = self.text[..at].strip_suffix(':').filter(|_| self.anchor == at && self.prose(at)) else { return };
+        let Some((start, emoji)) = shortcode(before).and_then(|(start, name)| Some((start, emojis::get_by_shortcode(name)?.as_str()))) else {
+            return;
+        };
+        let end = start + emoji.len();
+        self.step(start..at, emoji, (end, end), cx);
+    }
+
+    /// Lists the emoji whose name starts like the `:name` (two letters or more) before the caret, or a word in it does.
+    fn pick_emoji(&mut self, cx: &mut Context<Self>) {
+        let at = self.head;
+        self.picker = None;
+        if self.anchor != at || self.marked.is_some() || !self.prose(at) {
+            return;
+        }
+        let Some((start, name)) = shortcode(&self.text[..at]).filter(|(_, name)| name.len() >= 2) else { return };
+        let name = name.to_lowercase();
+        let rank = |code: &str| match code.find(name.as_str()) {
+            Some(0) => Some((0, code.len())),
+            Some(ix) if code[..ix].ends_with('_') => Some((1, code.len())),
+            _ => None,
+        };
+        let mut found: Vec<_> = emojis::iter()
+            .filter_map(|emoji| emoji.shortcodes().filter_map(|code| Some((rank(code)?, code, emoji.as_str()))).min())
+            .collect();
+        found.sort_by_key(|(rank, ..)| *rank);
+        let emojis: Vec<_> = found.into_iter().take(8).map(|(_, code, emoji)| (code, emoji)).collect();
+        if !emojis.is_empty() {
+            fonts::ensure(&emojis.iter().map(|(_, emoji)| *emoji).collect::<String>(), cx);
+            self.picker = Some(Picker { start, emojis, selected: 0 });
+        }
+        cx.notify();
+    }
+
+    /// Puts the picker's `ix`th emoji in place of the `:name`.
+    fn take_emoji(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let Some(picker) = self.picker.take() else { return };
+        let emoji = picker.emojis[ix].1;
+        let end = picker.start + emoji.len();
+        self.step(picker.start..self.head, emoji, (end, end), cx);
+    }
+
+    /// The emoji picker, below the caret, or above it near the window's bottom.
+    fn render_picker(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let (picker, caret) = (self.picker.as_ref()?, self.caret_bounds?);
+        let rows = picker.emojis.iter().enumerate().map(|(ix, (code, emoji))| {
+            let selected = ix == picker.selected;
+            div()
+                .id(ix)
+                .flex()
+                .gap(px(8.))
+                .px(px(8.))
+                .rounded(px(5.))
+                .text_color(if selected { theme::heading() } else { theme::text() })
+                .when(selected, |this| this.bg(theme::selected()))
+                .when(!selected, |this| this.hover(|style| style.bg(theme::raised())))
+                .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.take_emoji(ix, cx);
+                }))
+                .child(*emoji)
+                .child(div().text_color(theme::muted()).child(format!(":{code}:")))
+        });
+        let list = div()
+            .occlude()
+            .min_w(px(180.))
+            .p(px(4.))
+            .text_size(px(14.))
+            .line_height(px(26.))
+            .rounded(px(8.))
+            .border_1()
+            .border_color(theme::outline())
+            .bg(theme::surface())
+            .shadow_lg()
+            .children(rows);
+        Some(deferred(anchored().position(caret.bottom_left() + point(px(0.), px(4.))).snap_to_window_with_margin(px(8.)).child(list)))
     }
 
     /// Replaces the selection and puts the caret after the new text.
@@ -890,7 +1173,8 @@ impl Editor {
         }
         let line = &self.doc.lines[self.doc.line_at(self.head)];
         if self.head > line.content || line.content == line.start {
-            return self.remove(self.previous(self.head)..self.head, cx);
+            self.remove(self.previous(self.head)..self.head, cx);
+            return self.pick_emoji(cx);
         }
         // At the start of a list item or quote: step out of it one level at a time.
         match line.marker {
@@ -928,6 +1212,9 @@ impl Editor {
     }
 
     fn newline(&mut self, _: &Newline, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(picker) = &self.picker {
+            return self.take_emoji(picker.selected, cx);
+        }
         let selection = self.selection();
         let ix = self.doc.line_at(selection.start);
         let line = &self.doc.lines[ix];
@@ -940,8 +1227,20 @@ impl Editor {
                     Some(_) => new.push_str(&" ".repeat(prefix.len())),
                     None => new.push_str(prefix),
                 }
-                let indent = body.len() - body.trim_start().len();
-                new.push_str(&body[..indent]);
+                let mut indent = body[..body.len() - body.trim_start().len()].to_string();
+                let opener = &self.doc.lines[self.code_opener(ix)];
+                if !first && opener.script.as_ref().is_some_and(|script| script.language == Language::Python) {
+                    // shortcut: a `:` inside a trailing comment or string also indents, upgrade with a tokenizer if it bites.
+                    let code = body.trim();
+                    let keyword = code.split(|c: char| !c.is_alphanumeric() && c != '_').next().unwrap_or("");
+                    if code.ends_with(':') {
+                        indent.push_str("    ");
+                    } else if ["return", "pass", "break", "continue", "raise"].contains(&keyword) {
+                        let spaces = indent.len() - indent.trim_end_matches(' ').len();
+                        indent.truncate(indent.len() - spaces.min(4));
+                    }
+                }
+                new.push_str(&indent);
                 // Close a fence as soon as it is opened, or the rest of the note turns into code.
                 let fence: String = body.trim_start().chars().take_while(|c| "`~".contains(*c)).collect();
                 let last = self.doc.lines[ix..]
@@ -1121,6 +1420,12 @@ impl Editor {
 
     fn toggle_tasks(&mut self, _: &ToggleTask, window: &mut Window, cx: &mut Context<Self>) {
         let ix = self.doc.line_at(self.head);
+        if matches!(self.doc.lines[ix].block, Block::Code { .. }) {
+            let opener = self.code_opener(ix);
+            if self.doc.lines[opener].script.is_some() {
+                return self.run_script(opener, cx);
+            }
+        }
         if let Some((Marker::Task(_), _)) = self.doc.lines[ix].marker {
             self.toggle_task(ix, cx);
         } else {
@@ -1163,6 +1468,9 @@ impl Editor {
     }
 
     fn indent(&mut self, _: &Indent, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(picker) = &self.picker {
+            return self.take_emoji(picker.selected, cx);
+        }
         if let Some((at, text)) = self.suggestion.take() {
             complete::outcome(true);
             let end = at + text.len();
@@ -2009,6 +2317,11 @@ impl Editor {
         div().w_full().py(px(12.)).flex().justify_center().child(div().flex_none().child(shown))
     }
 
+    /// The fence line that opens the code block line `ix` is in.
+    fn code_opener(&self, ix: usize) -> usize {
+        (0..=ix).rev().find(|&i| matches!(self.doc.lines[i].block, Block::Code { first: true, .. })).unwrap_or(ix)
+    }
+
     fn script_block(&self, first: usize) -> Option<Range<usize>> {
         let opening = self.doc.lines.get(first)?;
         opening.script.as_ref()?;
@@ -2200,6 +2513,18 @@ impl Editor {
         let underlined = marked.map_or(Vec::new(), |marked| {
             shaped.rects(shaped.display.to_display(marked.start)..shaped.display.to_display(marked.end))
         });
+        // The word being typed isn't underlined until the caret leaves it.
+        let first = self.mistakes.partition_point(|mistake| mistake.range.start < line.start);
+        let squiggles: Vec<_> = self.mistakes[first..]
+            .iter()
+            .map(|mistake| mistake.range.clone())
+            .take_while(|mistake| mistake.start < line.end)
+            .filter(|mistake| !(focused && self.quiet && mistake.start <= self.head && self.head <= mistake.end))
+            .flat_map(|mistake| {
+                let end = mistake.end.min(line.end);
+                shaped.rects(shaped.display.to_display(mistake.start)..shaped.display.to_display(end))
+            })
+            .collect();
         // While dragging the selection, the caret shows where it will land.
         let moving = self.drag.as_ref().filter(|drag| drag.moving);
         let head = moving.map_or(self.head, |drag| drag.over);
@@ -2412,6 +2737,11 @@ impl Editor {
                     );
                     window.paint_quad(fill(at(line), theme::text()));
                 }
+                for rect in squiggles {
+                    let origin = at(rect).origin + point(px(0.), rect.size.height - px(5.));
+                    let wavy = UnderlineStyle { thickness: px(1.), color: Some(theme::error().into()), wavy: true };
+                    window.paint_underline(origin, rect.size.width, &wavy);
+                }
                 if let Some(caret) = caret {
                     let inset = (shaped.line_height * 0.14).round();
                     let caret = at(Bounds::new(
@@ -2419,7 +2749,14 @@ impl Editor {
                         size(px(2.), shaped.line_height - inset * 2.),
                     ));
                     window.paint_quad(fill(caret, theme::accent()).corner_radii(px(1.)));
-                    editor.update(cx, |editor, _| editor.caret_bounds = Some(caret));
+                    editor.update(cx, |editor, cx| {
+                        // The picker and fixes sit at the caret, which is only known now.
+                        let popup = editor.picker.is_some() || editor.caret_mistake().is_some();
+                        if popup && editor.caret_bounds != Some(caret) {
+                            cx.notify();
+                        }
+                        editor.caret_bounds = Some(caret);
+                    });
                 }
             },
         );
@@ -2546,9 +2883,14 @@ impl EntityInputHandler for Editor {
         let rest = typed.filter(|(_, text)| text.len() > new.len()).map(|(at, text)| (at + new.len(), text[new.len()..].to_string()));
         let caret = range.start + new.len();
         self.edit(range, new, (caret, caret), cx);
+        if new == ":" {
+            self.emojify(cx);
+        }
+        self.pick_emoji(cx);
         match rest {
             Some(rest) => self.suggestion = Some(rest),
-            None => self.suggest(cx),
+            None if self.picker.is_none() => self.suggest(cx),
+            None => {}
         }
     }
 
@@ -2604,6 +2946,15 @@ impl EntityInputHandler for Editor {
 impl EventEmitter<EditorEvent> for Editor {}
 
 /// Rectangles covering the part of `range` on this line, plus the line break when it runs past.
+/// The `:name` that `before` ends with, and where its colon is. The colon starts a line or follows a space, so
+/// times like 10:30 and links stay as they are.
+fn shortcode(before: &str) -> Option<(usize, &str)> {
+    let rest = before.trim_end_matches(|char: char| char.is_ascii_alphanumeric() || "_+-".contains(char));
+    let start = rest.strip_suffix(':')?.len();
+    let opens = rest[..start].chars().next_back().is_none_or(char::is_whitespace);
+    (opens && rest.len() < before.len()).then_some((start, &before[rest.len()..]))
+}
+
 fn line_rects(shaped: &Shaped, line: &Line, range: &Range<usize>) -> Vec<Bounds<Pixels>> {
     if range.is_empty() || range.start > line.end || range.end <= line.start {
         return Vec::new();
@@ -2644,6 +2995,8 @@ impl Render for Editor {
             .on_action(cx.listener(Self::newline))
             .on_action(cx.listener(Self::indent))
             .on_action(cx.listener(Self::dismiss))
+            .on_action(cx.listener(Self::fix))
+            .on_action(cx.listener(Self::ignore_word))
             .on_action(cx.listener(Self::outdent))
             .on_action(cx.listener(Self::select_all))
             .on_action(cx.listener(Self::cut))
@@ -2709,6 +3062,8 @@ impl Render for Editor {
                 .size_full(),
             )
             .children(self.render_scrollbar(cx))
+            .children(self.render_picker(cx))
+            .children(self.render_fixes(cx))
     }
 }
 
@@ -2797,6 +3152,71 @@ mod tests {
         editor.read_with(cx, |editor, _| assert_eq!(editor.suggestion, None));
         cx.simulate_keystrokes("tab");
         editor.read_with(cx, |editor, _| assert_eq!(editor.text, "Dear Anne\t"));
+    }
+
+    #[gpui::test]
+    fn mistakes_are_found_after_a_pause_and_move_with_edits(cx: &mut TestAppContext) {
+        let (editor, cx) = open(cx, "This is an test.\n\n```\nan test\n```\n");
+        cx.executor().advance_clock(Duration::from_millis(300));
+        cx.run_until_parked();
+        let ranges = |cx: &mut VisualTestContext| {
+            editor.read_with(cx, |editor, _| editor.mistakes.iter().map(|mistake| mistake.range.clone()).collect::<Vec<_>>())
+        };
+        assert_eq!(ranges(cx), [8..10]);
+        // Typing before it moves the underline at once, before the recheck.
+        cx.simulate_input("Oh. ");
+        assert_eq!(ranges(cx), [12..14]);
+    }
+
+    #[gpui::test]
+    fn the_caret_in_a_mistake_offers_fixes(cx: &mut TestAppContext) {
+        let (editor, cx) = open(cx, "This is an test.");
+        cx.executor().advance_clock(Duration::from_millis(300));
+        cx.run_until_parked();
+        // Typing hides the mistake at the caret; moving into it shows it, and Escape hides it again.
+        cx.simulate_input("!");
+        editor.update(cx, |editor, cx| editor.select(9, 9, cx));
+        cx.executor().advance_clock(Duration::from_millis(300));
+        cx.run_until_parked();
+        let rule = |cx: &mut VisualTestContext| editor.read_with(cx, |editor, _| editor.caret_mistake().map(|mistake| mistake.rule.clone()));
+        assert_eq!(rule(cx).as_deref(), Some("AnA"));
+        cx.simulate_keystrokes("escape");
+        assert_eq!(rule(cx), None);
+        editor.update(cx, |editor, cx| editor.select(11, 11, cx));
+        cx.simulate_keystrokes("alt-1");
+        editor.read_with(cx, |editor, _| assert_eq!((editor.text.as_str(), editor.head), ("!This is a test.", 10)));
+        cx.simulate_keystrokes("secondary-z");
+        editor.read_with(cx, |editor, _| assert_eq!(editor.text, "!This is an test."));
+    }
+
+    #[gpui::test]
+    fn ignoring_a_word_clears_it_everywhere(cx: &mut TestAppContext) {
+        let (editor, cx) = open(cx, "The Zorblax went home, and then the zorblax slept.");
+        cx.executor().advance_clock(Duration::from_millis(300));
+        cx.run_until_parked();
+        let count = |cx: &mut VisualTestContext| {
+            editor.read_with(cx, |editor, _| editor.mistakes.iter().filter(|mistake| mistake.spelling()).count())
+        };
+        assert_eq!(count(cx), 2);
+        editor.update(cx, |editor, cx| editor.select(5, 5, cx));
+        cx.simulate_keystrokes("alt-i");
+        assert_eq!(count(cx), 0);
+    }
+
+    #[gpui::test]
+    fn colon_names_turn_into_emoji(cx: &mut TestAppContext) {
+        assert_eq!(press(cx, "hi :rocket|", &["':'"]), "hi 🚀|");
+        assert_eq!(press(cx, "hi :rocket|", &["':'", "secondary-z"]), "hi :rocket:|");
+        // Two letters open the picker: arrows pick, Enter or Tab take, Escape closes it.
+        assert_eq!(press(cx, "|", &["':'", "'rocke'", "enter"]), "🚀|");
+        assert_eq!(press(cx, "a |", &["':'", "'roc'", "down", "tab"]), "a 🚀|");
+        assert_eq!(press(cx, "|", &["':'", "'roc'", "up", "down", "down", "enter"]), "🚀|");
+        assert_eq!(press(cx, "|", &["':'", "'rocx'", "backspace", "down", "enter"]), "🚀|");
+        assert_eq!(press(cx, "|", &["':'", "'roc'", "escape", "enter"]), ":roc\n|");
+        assert_eq!(press(cx, "|", &["':'", "'r'", "enter"]), ":r\n|");
+        assert_eq!(press(cx, "at 10:30|", &["':'"]), "at 10:30:|");
+        assert_eq!(press(cx, "hi :nope|", &["':'"]), "hi :nope:|");
+        assert_eq!(press(cx, "```\n:rocket|\n```", &["':'"]), "```\n:rocket:|\n```");
     }
 
     #[gpui::test]
@@ -2901,6 +3321,9 @@ mod tests {
         assert_eq!(press(cx, "```rs|\nrest", &["enter", "'x'"]), "```rs\nx|\n```\nrest");
         assert_eq!(press(cx, "```|\nx\n```", &["enter"]), "```\n|\nx\n```");
         assert_eq!(press(cx, "```\n  x|\n```", &["enter"]), "```\n  x\n  |\n```");
+        assert_eq!(press(cx, "```py\nif x:|\n```", &["enter"]), "```py\nif x:\n    |\n```");
+        assert_eq!(press(cx, "```py\ndef f():\n    return 1|\n```", &["enter"]), "```py\ndef f():\n    return 1\n|\n```");
+        assert_eq!(press(cx, "```rs\nif x:|\n```", &["enter"]), "```rs\nif x:\n|\n```");
     }
 
     #[gpui::test]
@@ -3010,6 +3433,16 @@ mod tests {
             assert_eq!(editor.selection(), 0..0, "the drag didn't select text");
             assert!((editor.scroll_offset() - max).abs() < px(1.), "dragged to the end");
         });
+    }
+
+    #[gpui::test]
+    fn ctrl_enter_runs_the_script_under_the_caret(cx: &mut TestAppContext) {
+        let text = "```python\nprint(1)\n```";
+        assert_eq!(press(cx, "```python\nprint(1)|\n```", &["secondary-enter"]), "```python\nprint(1)|\n```");
+        let (editor, cx) = open(cx, text);
+        editor.update(cx, |editor, cx| editor.select(12, 12, cx));
+        cx.simulate_keystrokes("secondary-enter");
+        editor.read_with(cx, |editor, _| assert!(editor.script_run.is_some()));
     }
 
     #[gpui::test]

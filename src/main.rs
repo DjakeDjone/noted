@@ -5,6 +5,7 @@ mod diagram;
 mod editor;
 mod find;
 mod fonts;
+mod grammar;
 mod markdown;
 mod notes;
 mod palette;

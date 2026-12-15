@@ -1,29 +1,46 @@
-//! Describes an image in a few words with Mirage (https://huggingface.co/Cactus-Compute/mirage): 22 MB, runs on
-//! this computer in under a second, through the Cactus engine that build.rs links in.
+//! Describes an image in one line with LFM2.5-VL-1.6B (https://huggingface.co/LiquidAI/LFM2.5-VL-1.6B-GGUF):
+//! 1.3 GB, run on this computer by llama.cpp, about 2 s per image. It reads the text in screenshots and diagrams,
+//! which the 22 MB Mirage before it never did; larger models were slower and ignored the length asked for.
 
 use futures::{FutureExt, future::Shared};
 use gpui::{App, Global, Task};
+use image::{DynamicImage, RgbImage, imageops::FilterType};
+use llama_cpp_2::{
+    context::params::LlamaContextParams,
+    llama_batch::LlamaBatch,
+    model::{LlamaChatMessage, LlamaModel, params::LlamaModelParams},
+    mtmd::{MtmdBitmap, MtmdContext, MtmdContextParams, MtmdInputText, mtmd_default_marker},
+    sampling::LlamaSampler,
+};
 use std::{
-    ffi::{CStr, c_char, c_int, c_ulonglong},
     fs, io,
+    num::NonZeroU32,
     path::{Path, PathBuf},
     process::Command,
-    ptr,
     sync::{Mutex, PoisonError},
 };
 
-/// The commit the code below was written for.
-const REVISION: &str = "76c1e9e53381aca8fc3843c636216c96ff220122";
-const FILE: &str = "mirage.cact";
-pub const SIZE: &str = "22 MB";
-const BYTES: u64 = 21_611_043;
+/// The commit of https://huggingface.co/LiquidAI/LFM2.5-VL-1.6B-GGUF the code below was written for.
+const REVISION: &str = "36fc16bc95133424921bcc3da009e83b2f23ffb5";
+/// The language model and its image encoder, with their sizes in bytes.
+const FILES: [(&str, u64); 2] =
+    [("LFM2.5-VL-1.6B-Q4_0.gguf", 695_752_480), ("mmproj-LFM2.5-VL-1.6b-Q8_0.gguf", 583_109_888)];
+pub const SIZE: &str = "1.3 GB";
+/// Images are shrunk to fit this square first: on notes' screenshots that is 3 to 8 times faster than full size,
+/// with nearly the same captions.
+const SIDE: u32 = 768;
+/// A shrunk image takes at most about 350 tokens.
+const CONTEXT: u32 = 2048;
+const MAX_TOKENS: usize = 48;
+const PROMPT: &str = "Write alt text for this image: one line, at most 15 words. Say what kind of image it is and \
+                      what it shows; for a screenshot, what the text or program is about. No preamble.";
 
 fn folder() -> PathBuf {
     crate::notes::drafts_folder().with_file_name("captioning")
 }
 
 pub fn downloaded() -> bool {
-    folder().join(FILE).exists()
+    FILES.iter().all(|(file, _)| folder().join(file).exists())
 }
 
 pub type Download = Shared<Task<Result<(), String>>>;
@@ -48,17 +65,26 @@ pub fn download(cx: &mut App) -> Download {
 /// How far the running download is, from 0 to 1.
 pub fn progress(cx: &App) -> Option<f32> {
     cx.try_global::<Downloading>().filter(|Downloading(task)| task.peek().is_none())?;
-    let bytes = fs::metadata(folder().join(format!("{FILE}.part"))).map_or(0, |metadata| metadata.len());
-    Some((bytes as f32 / BYTES as f32).min(1.))
+    let folder = folder();
+    let size = |path: PathBuf| fs::metadata(path).map_or(0, |metadata| metadata.len());
+    let done: u64 = FILES.iter().map(|(file, bytes)| size(folder.join(file)).max(size(folder.join(format!("{file}.part")))).min(*bytes)).sum();
+    let total: u64 = FILES.iter().map(|(_, bytes)| bytes).sum();
+    Some(done as f32 / total as f32)
 }
 
 fn download_model() -> io::Result<()> {
     let folder = folder();
-    // The earlier models' files, BLIP-large's 270 MB among them.
-    for old in ["blip-image-captioning-large-q4k.gguf", "tokenizer.json", "model.safetensors", "vocab.txt"] {
+    // The earlier models' files: Mirage's, and BLIP-large's 270 MB among them.
+    for old in ["mirage.cact", "blip-image-captioning-large-q4k.gguf", "tokenizer.json", "model.safetensors", "vocab.txt"] {
         fs::remove_file(folder.join(old)).ok();
     }
-    fetch(&folder, FILE, &format!("https://huggingface.co/Cactus-Compute/mirage/resolve/{REVISION}/{FILE}"))
+    for (file, _) in FILES {
+        if !folder.join(file).exists() {
+            let url = format!("https://huggingface.co/LiquidAI/LFM2.5-VL-1.6B-GGUF/resolve/{REVISION}/{file}");
+            fetch(&folder, file, &url)?;
+        }
+    }
+    Ok(())
 }
 
 /// Downloads `url` to `folder/file`, resuming a partial download.
@@ -79,72 +105,83 @@ pub fn fetch(folder: &Path, file: &str, url: &str) -> io::Result<()> {
     fs::rename(part, folder.join(file))
 }
 
-// The engine's C interface (cactus.h).
-unsafe extern "C" {
-    fn cactus_load(cact: *const u8, n: c_ulonglong) -> c_int;
-    fn cactus_last_error() -> *const c_char;
-    fn cactus_describe(
-        rgb: *const u8,
-        width: c_int,
-        height: c_int,
-        options: *const c_char,
-        language: *const c_char,
-        keywords: *const c_char,
-        out: *mut c_char,
-        out_capacity: c_int,
-    ) -> c_int;
-}
-
-/// Describes an encoded image (PNG, JPEG, …) in a few words, in lower case. The engine holds one model and runs
-/// one image at a time; the model stays loaded (about 50 MB) once used.
+/// Describes an encoded image (PNG, JPEG, …) in one line. One image at a time; the model stays loaded (about
+/// 1.5 GB) once used.
 pub fn describe(image: &[u8]) -> io::Result<String> {
-    let rgb = image::load_from_memory(image).map_err(io::Error::other)?.to_rgb8();
-    let mut out = vec![0u8; 64 * 1024];
-    {
-        static LOADED: Mutex<bool> = Mutex::new(false);
-        let mut loaded = LOADED.lock().unwrap_or_else(PoisonError::into_inner);
-        if !*loaded {
-            let model = fs::read(folder().join(FILE))?;
-            // The engine copies the model.
-            check(unsafe { cactus_load(model.as_ptr(), model.len() as c_ulonglong) })?;
-            *loaded = true;
+    let rgb = shrink(image::load_from_memory(image).map_err(io::Error::other)?);
+    let backend = crate::complete::backend().ok_or_else(|| io::Error::other("can't start llama.cpp"))?;
+    static LOADED: Mutex<Option<(LlamaModel, MtmdContext)>> = Mutex::new(None);
+    let mut loaded = LOADED.lock().unwrap_or_else(PoisonError::into_inner);
+    if loaded.is_none() {
+        let threads = threads();
+        let model = LlamaModel::load_from_file(backend, folder().join(FILES[0].0), &LlamaModelParams::default())
+            .map_err(io::Error::other)?;
+        let params = MtmdContextParams { n_threads: threads, print_timings: false, ..MtmdContextParams::default() };
+        let encoder = folder().join(FILES[1].0);
+        let encoder = MtmdContext::init_from_file(&encoder.to_string_lossy(), &model, &params).map_err(io::Error::other)?;
+        *loaded = Some((model, encoder));
+    }
+    let Some((model, encoder)) = loaded.as_mut() else { unreachable!() };
+
+    let params = LlamaContextParams::default()
+        .with_n_ctx(NonZeroU32::new(CONTEXT))
+        .with_n_batch(CONTEXT)
+        .with_n_threads(threads())
+        .with_n_threads_batch(threads());
+    let mut ctx = model.new_context(backend, params).map_err(io::Error::other)?;
+    let template = model.chat_template(None).map_err(io::Error::other)?;
+    let message = LlamaChatMessage::new("user".into(), format!("{}{PROMPT}", mtmd_default_marker())).map_err(io::Error::other)?;
+    let text = model.apply_chat_template(&template, &[message], true).map_err(io::Error::other)?;
+    let bitmap = MtmdBitmap::from_image_data(rgb.width(), rgb.height(), rgb.as_raw()).map_err(io::Error::other)?;
+    let chunks = encoder
+        .tokenize(MtmdInputText { text, add_special: true, parse_special: true }, &[&bitmap])
+        .map_err(io::Error::other)?;
+    let mut pos = chunks.eval_chunks(encoder, &mut ctx, 0, 0, CONTEXT as i32, true).map_err(io::Error::other)?;
+
+    let vocab = model.vocab();
+    let mut sampler = LlamaSampler::greedy();
+    let mut batch = LlamaBatch::new(1, 1);
+    let mut bytes = Vec::new();
+    for _ in 0..MAX_TOKENS {
+        let token = sampler.sample(&ctx, -1);
+        if vocab.is_eog(token) {
+            break;
         }
-        // Only its notes, which name what the image shows: skips the object outlines and text positions.
-        let options = c"{\"sections\":[\"reasoning\"]}";
-        check(unsafe {
-            cactus_describe(
-                rgb.as_ptr(),
-                rgb.width() as c_int,
-                rgb.height() as c_int,
-                options.as_ptr(),
-                ptr::null(),
-                ptr::null(),
-                out.as_mut_ptr().cast(),
-                out.len() as c_int,
-            )
-        })?;
+        bytes.extend(vocab.token_to_piece(token, false, None));
+        // One line is all that's kept.
+        if String::from_utf8_lossy(&bytes).trim_start().contains('\n') {
+            break;
+        }
+        batch.clear();
+        batch.add(token, pos, &[0], true).map_err(io::Error::other)?;
+        ctx.decode(&mut batch).map_err(io::Error::other)?;
+        pos += 1;
     }
-    let json = CStr::from_bytes_until_nul(&out).map_err(io::Error::other)?.to_string_lossy();
-    caption(&json).ok_or_else(|| io::Error::other(format!("no description in {json}")))
+    let text = String::from_utf8_lossy(&bytes);
+    caption(&text).ok_or_else(|| io::Error::other(format!("no description in {text:?}")))
 }
 
-fn check(code: c_int) -> io::Result<()> {
-    if code >= 0 {
-        return Ok(());
-    }
-    let error = unsafe { cactus_last_error() };
-    Err(io::Error::other(if error.is_null() {
-        "the captioning model failed".into()
-    } else {
-        unsafe { CStr::from_ptr(error) }.to_string_lossy().into_owned()
-    }))
+/// Half the cores, up to 8: captions run in the background while the editor and autocomplete keep theirs.
+fn threads() -> i32 {
+    std::thread::available_parallelism().map_or(4, |n| (n.get() / 2).clamp(1, 8)) as i32
 }
 
-/// Mirage's notes read "lang: en | two spotted dogs, pink blanket | dogs are pets …": the second part is the caption.
-fn caption(json: &str) -> Option<String> {
-    let notes: serde_json::Value = serde_json::from_str(json).ok()?;
-    let caption = notes["reasoning"].as_str()?.split(" | ").nth(1)?.trim();
-    (!caption.is_empty()).then(|| caption.to_string())
+/// The image shrunk to fit `SIDE`, its transparent parts on white.
+fn shrink(image: DynamicImage) -> RgbImage {
+    let image = if image.width().max(image.height()) > SIDE { image.resize(SIDE, SIDE, FilterType::Triangle) } else { image };
+    let rgba = image.to_rgba8();
+    RgbImage::from_fn(rgba.width(), rgba.height(), |x, y| {
+        let [r, g, b, a] = rgba.get_pixel(x, y).0;
+        let on_white = |c: u8| ((c as u32 * a as u32 + 255 * (255 - a as u32)) / 255) as u8;
+        image::Rgb([on_white(r), on_white(g), on_white(b)])
+    })
+}
+
+/// The model's first line, without markdown or quotes around it.
+fn caption(text: &str) -> Option<String> {
+    let line = text.lines().map(str::trim).find(|line| !line.is_empty())?;
+    let line = line.trim_matches(|c| matches!(c, '*' | '"' | '`')).trim();
+    (!line.is_empty()).then(|| line.to_string())
 }
 
 #[cfg(test)]
@@ -162,10 +199,18 @@ mod tests {
     }
 
     #[test]
-    fn caption_is_the_second_note() {
-        let json = r#"{"reasoning":"lang: en | two spotted dogs, pink blanket | dogs are pets | breed unknown"}"#;
-        assert_eq!(caption(json).as_deref(), Some("two spotted dogs, pink blanket"));
-        assert_eq!(caption(r#"{"reasoning":"lang: en"}"#), None);
-        assert_eq!(caption("{}"), None);
+    fn caption_is_the_first_line_unwrapped() {
+        assert_eq!(caption("\n**Chalk drawing of a house.**\nMore.").as_deref(), Some("Chalk drawing of a house."));
+        assert_eq!(caption("\"A table\"").as_deref(), Some("A table"));
+        assert_eq!(caption(" \n "), None);
+        assert_eq!(caption("**"), None);
+    }
+
+    #[test]
+    fn shrink_fits_the_square_and_puts_transparency_on_white() {
+        let image = DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(1536, 384, image::Rgba([0, 0, 0, 0])));
+        let rgb = shrink(image);
+        assert_eq!(rgb.dimensions(), (768, 192));
+        assert_eq!(rgb.get_pixel(0, 0).0, [255, 255, 255]);
     }
 }

@@ -254,11 +254,21 @@ fn refit(presses: &[(bool, [f64; 4])]) -> [f64; 5] {
     weights
 }
 
+/// llama.cpp, set up once for the process: autocomplete and captioning share it, since it can't be set up twice.
+pub fn backend() -> Option<&'static LlamaBackend> {
+    static BACKEND: OnceLock<Option<LlamaBackend>> = OnceLock::new();
+    BACKEND
+        .get_or_init(|| {
+            send_logs_to_tracing(LogOptions::default().with_logs_enabled(false));
+            LlamaBackend::init().ok()
+        })
+        .as_ref()
+}
+
 fn run(inbox: mpsc::Receiver<Job>) {
-    send_logs_to_tracing(LogOptions::default().with_logs_enabled(false));
     // Returning drops `inbox`, so every request resolves to nothing.
-    let Ok(backend) = LlamaBackend::init() else { return };
-    let model = match LlamaModel::load_from_file(&backend, folder().join(FILE), &LlamaModelParams::default()) {
+    let Some(backend) = backend() else { return };
+    let model = match LlamaModel::load_from_file(backend, folder().join(FILE), &LlamaModelParams::default()) {
         Ok(model) => model,
         Err(error) => return eprintln!("can't load the autocomplete model: {error}"),
     };
@@ -268,7 +278,7 @@ fn run(inbox: mpsc::Receiver<Job>) {
         .with_n_seq_max(2)
         .with_n_threads(THREADS)
         .with_n_threads_batch(THREADS);
-    let ctx = match model.new_context(&backend, params) {
+    let ctx = match model.new_context(backend, params) {
         Ok(ctx) => ctx,
         Err(error) => return eprintln!("can't start the autocomplete model: {error}"),
     };

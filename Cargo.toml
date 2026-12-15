@@ -15,14 +15,25 @@ serde_json = "1"
 libc = ">=0.2.182, <0.2.190"
 futures = "0.3"
 async-process = "2.6"
-# Runs the autocomplete model (src/complete.rs); builds llama.cpp, so it needs cmake.
-llama-cpp-2 = "0.1.161"
+# Runs the autocomplete and captioning models (src/complete.rs, src/caption.rs); builds llama.cpp, so it needs
+# cmake. `mtmd` is its image input.
+llama-cpp-2 = { version = "0.1.161", features = ["mtmd"] }
 # Draws ```mermaid blocks (src/diagram.rs); resvg already comes with gpui, which keeps its own renderer private.
 mermaid-rs-renderer = { version = "0.3.1", default-features = false }
 resvg = { version = "0.45", default-features = false, features = ["text", "system-fonts"] }
+emojis = "0.9.1"
+# Checks English grammar and spelling (src/grammar.rs); `concurrent` makes the linter Send.
+harper-core = { version = "3.2.0", default-features = false, features = ["concurrent"] }
+# German checks (src/grammar.rs): which language a paragraph is in, Hunspell spelling, and LanguageTool's
+# grammar rules ported to Rust. nlprule's rule files (build.rs) only load in this exact version.
+whatlang = "0.18"
+spellbook = "0.4"
+nlprule = "=0.6.4"
+# Unpacks nlprule's rule files; already in the dependency tree.
+flate2 = "1"
 
 [build-dependencies]
-# Checks the downloaded captioning engine; already in the dependency tree.
+# Checks the files build.rs downloads; already in the dependency tree.
 sha2 = "0.10"
 
 [dev-dependencies]
