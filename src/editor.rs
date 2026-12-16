@@ -4,6 +4,7 @@ use crate::{
     caption, complete,
     diagram::{self, Diagram, Drawn, Shake},
     fonts, grammar,
+    icons::icon,
     markdown::{self, Block, Display, Doc, Line, Marker},
     script::Language,
     syntax::Token,
@@ -25,13 +26,14 @@ use unicode_segmentation::UnicodeSegmentation;
 const COLUMN: f32 = 720.;
 const GUTTER: f32 = 48.;
 const INDENT: f32 = 28.;
-const QUOTE: f32 = 20.;
+const QUOTE: f32 = 22.;
+const QUOTE_PADDING: f32 = 9.;
 const CODE_INSET: f32 = 16.;
-const CODE_PADDING: f32 = 6.;
+const CODE_PADDING: f32 = 10.;
 const RUN_WIDTH: f32 = 48.;
-const TOP: f32 = 32.;
+const TOP: f32 = 42.;
 const BOTTOM: f32 = 220.;
-// Keeps the caret clear of the floating status bar.
+// Leave a little context when following the caret.
 const SCROLL_MARGIN: f32 = 36.;
 const BLINK: Duration = Duration::from_millis(530);
 const FLASH: Duration = Duration::from_millis(900);
@@ -45,8 +47,6 @@ const SWIPE_SAMPLE: Duration = Duration::from_millis(60);
 const SWIPE_PAUSE: Duration = Duration::from_millis(40);
 /// Time for a fling to lose about two thirds of its speed.
 const FRICTION: f32 = 0.325;
-/// Space the scrollbar leaves at the bottom for the floating status bar.
-const SCROLLBAR_BOTTOM: f32 = 32.;
 
 /// Key contexts: a note being edited, and any text field.
 pub const NOTE: &str = "Note";
@@ -1887,25 +1887,49 @@ impl Editor {
         (window.viewport_size().width - px(self.inset) - px(GUTTER) * 2.).clamp(px(120.), px(COLUMN))
     }
 
+    /// The outer quote is one panel even when the quote depth changes inside it.
+    fn quote_edges(&self, ix: usize) -> (bool, bool) {
+        let lines = &self.doc.lines;
+        (
+            ix == 0 || lines[ix - 1].quotes == 0,
+            ix + 1 == lines.len() || lines[ix + 1].quotes == 0,
+        )
+    }
+
     fn metrics(&self, ix: usize, empty: bool) -> (f32, f32, f32, f32) {
         let line = &self.doc.lines[ix];
-        let (font_size, mut line_height, above, below) = match line.block {
-            Block::Heading(1) => (30., 40., 18., 8.),
-            Block::Heading(2) => (24., 33., 18., 6.),
-            Block::Heading(3) => (20., 29., 14., 4.),
-            Block::Heading(4) => (17.5, 27., 10., 2.),
+        let (font_size, mut line_height, mut above, mut below) = match line.block {
+            Block::Heading(1) => (36., 46., 20., 6.),
+            Block::Heading(2) => (26., 35., 15., 3.),
+            Block::Heading(3) => (21., 30., 12., 2.),
+            Block::Heading(4) => (18., 28., 10., 2.),
             Block::Heading(_) => (16., 27., 8., 0.),
             Block::Code { first, last } => {
-                (14., 23., if first { CODE_PADDING } else { 0. }, if last { CODE_PADDING } else { 0. })
+                // A hidden fence needs only a little space. A blank line of code keeps its full height.
+                let hidden = empty && line.content < line.end && (first || last);
+                let height = if hidden { 3. } else { 23. };
+                (14., height, if first { CODE_PADDING } else { 0. }, if last { CODE_PADDING } else { 0. })
             }
             Block::Table { divider: true, .. } if empty => (14., 1., 0., 0.),
             Block::Table { .. } => (14., 34., 0., 0.),
             _ => (16., 27., 0., 0.),
         };
+        if ix == 0 && self.field.is_none() {
+            above = TOP;
+        }
+        if line.quotes > 0 {
+            let (first, last) = self.quote_edges(ix);
+            if first {
+                above += QUOTE_PADDING;
+            }
+            if last {
+                below += QUOTE_PADDING;
+            }
+        }
         if empty && !line.images.is_empty() {
             line_height = 8.;
-        } else if empty && line.start == line.end && line.block == Block::Text && self.field.is_none() {
-            line_height = 20.; // blank lines separate paragraphs
+        } else if empty && line.start == line.end && line.block == Block::Text && self.field.is_none() && ix > 0 {
+            line_height = 17.; // blank lines separate paragraphs
         }
         (font_size, line_height, above, below)
     }
@@ -1984,12 +2008,13 @@ impl Editor {
         let inset = match line.block {
             // A field has no margin for the caret to stick out into.
             _ if self.field.is_some() => px(2.),
-            Block::Code { .. } => px(CODE_INSET),
+            Block::Code { .. } | Block::Table { .. } => px(CODE_INSET),
             _ => px(0.),
         };
-        let top = if ix == 0 && self.field.is_none() { px(TOP) } else { px(above) };
+        let top = px(above);
         let x = px(QUOTE) * line.quotes as f32 + px(INDENT) * line.indent as f32 + inset;
-        let width = self.column(window) - x - inset;
+        let right = if line.quotes > 0 { px(QUOTE) } else { px(0.) };
+        let width = self.column(window) - x - inset - right;
         let width = if line.script.is_some() { (width - px(RUN_WIDTH)).max(px(16.)) } else { width.max(px(60.)) };
         // The suggestion is laid out as part of the line, after its end, so it wraps with it.
         let mut shown = display.text.clone();
@@ -2195,7 +2220,7 @@ impl Editor {
     fn scrollbar(&self) -> Option<(Pixels, Pixels, Pixels)> {
         let max = self.list.max_offset();
         let viewport = self.list.bounds.size.height;
-        let track = viewport - px(SCROLLBAR_BOTTOM) - px(4.);
+        let track = viewport - px(8.);
         if self.field.is_some() || max <= px(0.) || track <= px(0.) {
             return None;
         }
@@ -2438,6 +2463,41 @@ impl Editor {
         )
     }
 
+    fn empty_actions(&self, cx: &mut Context<Self>) -> Div {
+        let button = |name: &'static str, label: &'static str, action: Box<dyn Action>| {
+            div()
+                .id(name)
+                .debug_selector(|| name.into())
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .h(px(30.))
+                .px(px(9.))
+                .rounded(px(7.))
+                .border_1()
+                .border_color(theme::border())
+                .text_size(px(12.5))
+                .text_color(theme::soft())
+                .cursor_pointer()
+                .hover(|style| style.bg(theme::raised()).text_color(theme::heading()))
+                .child(icon(name, 15.).text_color(theme::accent()))
+                .child(label)
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    window.focus(&this.focus);
+                    window.dispatch_action(action.boxed_clone(), cx);
+                }))
+        };
+        div()
+            .flex()
+            .flex_wrap()
+            .gap(px(8.))
+            .mt(px(16.))
+            .child(button("heading", "Heading", Box::new(TurnInto(Kind::Heading(1)))))
+            .child(button("tasks", "Task list", Box::new(TurnInto(Kind::Tasks))))
+            .child(button("image", "Image", Box::new(InsertImage)))
+    }
+
     fn render_line(
         &mut self,
         ix: usize,
@@ -2541,11 +2601,20 @@ impl Editor {
                 .flex()
                 .items_center();
             match marker {
-                Marker::Bullet => slot.pl(px(9.)).child(div().size(px(5.)).rounded_full().bg(theme::muted())),
+                Marker::Bullet => slot.pl(px(9.)).child(
+                    div()
+                        .size(px(6.))
+                        .rounded_full()
+                        .border_1()
+                        .border_color(theme::accent())
+                        .when(line.indent == 1, |dot| dot.bg(theme::accent())),
+                ),
                 Marker::Number(number) => slot
                     .justify_end()
                     .pr(px(8.))
-                    .text_color(theme::muted())
+                    .text_size(px(14.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme::accent())
                     .child(div().flex_none().child(format!("{number}."))),
                 Marker::Task(done) => slot.pl(px(2.)).child(
                     div()
@@ -2655,6 +2724,7 @@ impl Editor {
             .collect();
         let block = line.block;
         let quotes = line.quotes;
+        let quote_edges = (quotes > 0).then(|| self.quote_edges(ix));
         let hidden_rule = block == Block::Rule && shaped.display.text.is_empty();
         let placeholder = self.text.is_empty().then(|| {
             div()
@@ -2663,6 +2733,7 @@ impl Editor {
                 .left(shaped.origin.x)
                 .text_color(theme::muted())
                 .child(self.placeholder)
+                .when(self.field.is_none(), |this| this.w(column).child(self.empty_actions(cx)))
         });
         let editor = cx.entity();
         let painting = canvas(
@@ -2670,13 +2741,22 @@ impl Editor {
             move |bounds, _, window, cx| {
                 let at = |rect: Bounds<Pixels>| Bounds::new(bounds.origin + rect.origin, rect.size);
                 let text_height = shaped.line_height * shaped.rows.len() as f32;
-                for depth in 0..quotes {
-                    let top = if ix == 0 { shaped.origin.y } else { px(0.) };
-                    let bar = Bounds::new(
-                        point(px(QUOTE) * depth as f32, top),
-                        size(px(3.), shaped.height - top),
-                    );
-                    window.paint_quad(fill(at(bar), theme::accent_line()));
+                // Adjacent rows share their edges so wrapped and multi-line blocks read as one.
+                let corners = |first, last| {
+                    let top = if first { px(9.) } else { px(0.) };
+                    let bottom = if last { px(9.) } else { px(0.) };
+                    Corners { top_left: top, top_right: top, bottom_left: bottom, bottom_right: bottom }
+                };
+                if let Some((first, last)) = quote_edges {
+                    let top = if ix == 0 { px(TOP) } else { px(0.) };
+                    let height = shaped.height - top;
+                    let panel = Bounds::new(point(px(0.), top), size(bounds.size.width, height));
+                    let tint = Hsla::from(theme::accent()).opacity(0.06);
+                    window.paint_quad(fill(at(panel), tint).corner_radii(corners(first, last)));
+                    for depth in 0..quotes {
+                        let bar = Bounds::new(point(px(QUOTE) * depth as f32, top), size(px(3.), height));
+                        window.paint_quad(fill(at(bar), if depth == 0 { theme::accent() } else { theme::accent_line() }));
+                    }
                 }
                 match block {
                     Block::Code { first, last } => {
@@ -2686,19 +2766,27 @@ impl Editor {
                             point(left, top),
                             size(bounds.size.width - left, shaped.height - top),
                         );
-                        let radius = |round| if round { px(8.) } else { px(0.) };
-                        window.paint_quad(fill(at(panel), theme::surface()).corner_radii(Corners {
-                            top_left: radius(first),
-                            top_right: radius(first),
-                            bottom_left: radius(last),
-                            bottom_right: radius(last),
-                        }));
-                    }
-                    Block::Table { divider: false, .. } => {
-                        let border = Bounds::new(
-                            point(shaped.origin.x, shaped.height - px(1.)),
-                            size(bounds.size.width - shaped.origin.x, px(1.)),
+                        let edges = Edges {
+                            top: if first { px(1.) } else { px(0.) },
+                            bottom: if last { px(1.) } else { px(0.) },
+                            left: px(1.),
+                            right: px(1.),
+                        };
+                        window.paint_quad(
+                            fill(at(panel), theme::surface())
+                                .corner_radii(corners(first, last))
+                                .border_widths(edges)
+                                .border_color(theme::outline()),
                         );
+                    }
+                    Block::Table { header, divider: false } => {
+                        let left = shaped.origin.x - px(CODE_INSET);
+                        let width = bounds.size.width - left;
+                        if header {
+                            let panel = Bounds::new(point(left, shaped.origin.y), size(width, text_height));
+                            window.paint_quad(fill(at(panel), theme::raised()).corner_radii(corners(true, false)));
+                        }
+                        let border = Bounds::new(point(left, shaped.height - px(1.)), size(width, px(1.)));
                         window.paint_quad(fill(at(border), theme::border()));
                     }
                     Block::Rule if hidden_rule => {
@@ -2716,7 +2804,7 @@ impl Editor {
                         rect.origin + point(px(-2.), px(3.)),
                         size(rect.size.width + px(4.), rect.size.height - px(6.)),
                     );
-                    window.paint_quad(fill(at(pill), theme::surface()).corner_radii(px(5.)));
+                    window.paint_quad(fill(at(pill), Hsla::from(theme::code()).opacity(0.1)).corner_radii(px(4.)));
                 }
                 for rect in flashed {
                     let rect = Bounds::new(
@@ -2739,7 +2827,8 @@ impl Editor {
                 }
                 for rect in squiggles {
                     let origin = at(rect).origin + point(px(0.), rect.size.height - px(5.));
-                    let wavy = UnderlineStyle { thickness: px(1.), color: Some(theme::error().into()), wavy: true };
+                    let color = Hsla::from(theme::error()).opacity(0.75);
+                    let wavy = UnderlineStyle { thickness: px(1.), color: Some(color), wavy: true };
                     window.paint_underline(origin, rect.size.width, &wavy);
                 }
                 if let Some(caret) = caret {
@@ -3109,6 +3198,23 @@ mod tests {
             }
             text
         })
+    }
+
+    #[gpui::test]
+    fn empty_note_buttons_apply_the_format_and_leave_the_caret_ready(cx: &mut TestAppContext) {
+        let (editor, cx) = open(cx, "");
+        cx.run_until_parked();
+        for (button, prefix) in [("heading", "# "), ("tasks", "- [ ] ")] {
+            let center = cx.debug_bounds(button).unwrap().center();
+            cx.simulate_click(center, gpui::Modifiers::none());
+            cx.simulate_input("One");
+            cx.run_until_parked();
+            // The same spot is part of the editor again, so clicking cannot toggle the format off.
+            cx.simulate_click(center, gpui::Modifiers::none());
+            assert_eq!(editor.read_with(cx, |editor, _| editor.text.clone()), format!("{prefix}One"));
+            cx.simulate_keystrokes("secondary-a backspace");
+            cx.run_until_parked();
+        }
     }
 
     #[gpui::test]

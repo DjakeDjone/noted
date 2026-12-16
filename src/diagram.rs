@@ -479,12 +479,7 @@ impl Shake {
             .map(|(ix, node)| {
                 let origin = at(node.origin + offsets[ix]);
                 let boxed = polygon(node.shape, node.size).is_none() && node.shape != NodeShape::Text;
-                let radius = match node.shape {
-                    NodeShape::Circle | NodeShape::DoubleCircle | NodeShape::Stadium => node.size.height / 2.,
-                    NodeShape::RoundRect => 14.,
-                    NodeShape::ForkJoin => 3.,
-                    _ => 8.,
-                };
+                let radius = radius(node.shape, node.size);
                 let lifted = held == Some(ix);
                 div()
                     .absolute()
@@ -611,6 +606,33 @@ fn group_bounds(group: &Group, graph: &Graph, offsets: &[Point<f32>]) -> Bounds<
     Bounds::new(min, size(max.x - min.x, max.y - min.y))
 }
 
+fn radius(shape: NodeShape, s: Size<f32>) -> f32 {
+    match shape {
+        NodeShape::Circle | NodeShape::DoubleCircle | NodeShape::Stadium => s.height / 2.,
+        NodeShape::RoundRect => 14.,
+        NodeShape::ForkJoin => 3.,
+        _ => 8.,
+    }
+}
+
+/// Where a line may meet a node, within its own box: each corner and the middle of each side.
+fn anchors(node: &Node) -> Vec<Point<f32>> {
+    let corners = polygon(node.shape, node.size).unwrap_or_else(|| {
+        let (w, h) = (node.size.width, node.size.height);
+        // A rounded corner is met on its curve, not at the empty box corner.
+        let i = radius(node.shape, node.size).min(w / 2.).min(h / 2.) * (1. - std::f32::consts::FRAC_1_SQRT_2);
+        vec![point(i, i), point(w - i, i), point(w - i, h - i), point(i, h - i)]
+    });
+    let sides = |c: &[Point<f32>]| (0..c.len()).map(|k| (c[k] + c[(k + 1) % c.len()]) * 0.5).collect::<Vec<_>>();
+    let mut out = match polygon(node.shape, node.size) {
+        Some(_) => sides(&corners),
+        // Box sides are straight, so their middles are the outer box's.
+        None => sides(&[point(0., 0.), point(node.size.width, 0.), point(node.size.width, node.size.height), point(0., node.size.height)]),
+    };
+    out.extend(corners);
+    out
+}
+
 /// Corners of shapes that aren't boxes, within the node's own box.
 fn polygon(shape: NodeShape, s: Size<f32>) -> Option<Vec<Point<f32>>> {
     let (w, h, i) = (s.width, s.height, s.height / 4.);
@@ -708,7 +730,20 @@ fn paint(
 /// Each edge as drawn: a smooth line through its points, bent between its moved ends.
 fn edge_lines(graph: &Graph, offsets: &[Point<f32>]) -> Vec<Vec<Point<f32>>> {
     let bent = |edge: &Edge| edge.points.iter().zip(&edge.along).map(|(p, t)| *p + bend(edge, offsets, *t)).collect::<Vec<_>>();
-    graph.edges.iter().map(|edge| smooth(&bent(edge))).collect()
+    let at = |ix: usize| anchors(&graph.nodes[ix]).into_iter().map(move |p| p + graph.nodes[ix].origin + offsets[ix]);
+    graph
+        .edges
+        .iter()
+        .map(|edge| match (edge.from, edge.to) {
+            // Straight between the nearest anchors of both ends; sides come first, so they win ties.
+            (Some(a), Some(b)) if a != b => {
+                let pairs = at(a).flat_map(|p| at(b).map(move |q| (p, q)));
+                let (p, q) = pairs.min_by(|x, y| distance(x.1 - x.0).total_cmp(&distance(y.1 - y.0))).unwrap();
+                vec![p, q]
+            }
+            _ => smooth(&bent(edge)),
+        })
+        .collect()
 }
 
 /// Points along d3's `curveBasis` through `p`, which mermaid draws edges with, close enough to draw it with straight lines.
@@ -876,6 +911,18 @@ mod tests {
         // A smoothed line keeps its ends.
         let line = smooth(&[point(0., 0.), point(10., 0.), point(10., 10.), point(20., 10.)]);
         assert_eq!((line[0], *line.last().unwrap()), (point(0., 0.), point(20., 10.)));
+    }
+
+    #[test]
+    fn lines_meet_the_nearest_side_or_corner() {
+        let Some(Drawn::Graph(graph)) = draw("graph LR\n  A[a] --> B{b}", DARK) else { panic!() };
+        let (a, b) = (&graph.nodes[0], &graph.nodes[1]);
+        // B dropped straight below A: A's bottom middle to B's top corner.
+        let offsets = [point(0., 0.), a.origin - b.origin + point((a.size.width - b.size.width) / 2., 200.)];
+        let line = &edge_lines(&graph, &offsets)[0];
+        let bottom = a.origin + point(a.size.width / 2., a.size.height);
+        let top = b.origin + offsets[1] + point(b.size.width / 2., 0.);
+        assert_eq!((line[0], line[1]), (bottom, top));
     }
 
     #[test]

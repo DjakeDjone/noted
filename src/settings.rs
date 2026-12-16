@@ -81,13 +81,32 @@ impl Settings {
     }
 }
 
+/// The panel's width; the theme previews and the descriptions need the room.
+const WIDTH: f32 = 600.;
+
 fn section(name: &'static str) -> Div {
-    div().px(px(12.)).pt(px(10.)).pb(px(6.)).text_size(px(12.)).text_color(theme::muted()).child(name)
+    div()
+        .px(px(4.))
+        .pt(px(20.))
+        .pb(px(8.))
+        .text_size(px(11.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(theme::muted())
+        .child(name)
+}
+
+/// Rows that belong together, in one box with lines between them.
+fn group(rows: Vec<AnyElement>) -> Div {
+    div().flex().flex_col().rounded(px(10.)).border_1().border_color(theme::outline()).children(
+        rows.into_iter()
+            .enumerate()
+            .map(|(ix, row)| div().when(ix > 0, |this| this.border_t_1().border_color(theme::outline())).child(row)),
+    )
 }
 
 fn switch(on: bool) -> Div {
     div()
-        .w(px(34.))
+        .w(px(36.))
         .h(px(20.))
         .flex_none()
         .p(px(3.))
@@ -98,18 +117,31 @@ fn switch(on: bool) -> Div {
         .child(div().size(px(14.)).rounded_full().bg(if on { theme::surface() } else { theme::muted() }))
 }
 
-/// A setting that is on or off.
-fn toggle(id: &'static str, name: &'static str, description: impl Into<SharedString>, on: bool) -> Stateful<Div> {
-    row(id, false)
-        .py(px(8.))
+/// A name with what it does under it, and `control` on the right.
+fn labeled(id: &'static str, name: &'static str, description: impl Into<SharedString>, control: impl IntoElement) -> Stateful<Div> {
+    div()
+        .id(id)
+        .px(px(16.))
+        .py(px(12.))
+        .flex()
+        .items_center()
+        .gap(px(20.))
         .child(
             div()
                 .flex_1()
                 .min_w_0()
-                .child(name)
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .child(div().text_color(theme::heading()).child(name))
                 .child(div().text_size(px(12.)).text_color(theme::muted()).child(description.into())),
         )
-        .child(switch(on))
+        .child(control)
+}
+
+/// A setting that is on or off.
+fn toggle(id: &'static str, name: &'static str, description: impl Into<SharedString>, on: bool) -> Stateful<Div> {
+    labeled(id, name, description, switch(on)).cursor_pointer()
 }
 
 /// How sure the model must be to show a suggestion, in percent, with what that gives on held-out notes.
@@ -119,52 +151,112 @@ const THRESHOLDS: [(u32, &str, &str); 3] = [
     (40, "Rarely", "At about 1 in 7 pauses, 2 in 3 right"),
 ];
 
-fn row(id: impl Into<ElementId>, selected: bool) -> Stateful<Div> {
+/// A small picture of the theme: its sidebar, a heading, a line of text and a link.
+fn preview(theme: &theme::Theme, selected: bool) -> Div {
+    let colors = &theme.colors;
+    let line = |width: f32, height: f32, color: u32| div().w(px(width)).h(px(height)).rounded_full().bg(rgba(color));
     div()
-        .id(id)
-        .min_h(px(38.))
-        .px(px(12.))
+        .h(px(68.))
         .flex()
-        .items_center()
-        .gap(px(12.))
         .rounded(px(8.))
-        .cursor_pointer()
-        .when(selected, |this| this.bg(theme::selected()).text_color(theme::heading()))
-        .when(!selected, |this| this.hover(|style| style.bg(theme::raised())))
+        .border_2()
+        .border_color(if selected { theme::accent() } else { theme::outline() })
+        .bg(rgba(colors.background))
+        .child(div().w(px(22.)).h_full().rounded_l(px(6.)).bg(rgba(colors.sidebar)))
+        .child(
+            div()
+                .flex_1()
+                .p(px(10.))
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .child(line(34., 6., colors.heading))
+                .child(line(56., 4., colors.muted))
+                .child(line(40., 4., colors.accent)),
+        )
 }
 
 impl Render for Settings {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (current, translucent, captions) = (theme::current_index(), theme::translucent(), theme::captions());
         let themes = THEMES.iter().enumerate().map(|(ix, option)| {
-            row(("theme", ix), ix == current)
-                .child(
-                    div()
-                        .size(px(18.))
-                        .flex_none()
-                        .rounded_full()
-                        .border_2()
-                        .border_color(rgba(option.colors.accent))
-                        .bg(rgba(option.colors.background)),
-                )
-                .child(option.name)
+            let selected = ix == current;
+            div()
+                .id(("theme", ix))
+                .flex_1()
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .cursor_pointer()
+                .text_color(if selected { theme::heading() } else { theme::soft() })
+                .when(selected, |this| this.font_weight(FontWeight::SEMIBOLD))
+                .when(!selected, |this| this.hover(|style| style.text_color(theme::heading())))
+                .child(preview(option, selected))
+                .child(div().px(px(2.)).child(option.name))
                 .on_click(cx.listener(move |this, _, window, cx| this.apply(ix, translucent, captions, window, cx)))
         });
         let chosen = (theme::threshold() * 100.).round() as u32;
-        let thresholds = THRESHOLDS.map(|(percent, name, description)| {
-            row(("threshold", percent as usize), percent == chosen)
-                .py(px(6.))
-                .child(
-                    div()
-                        .flex_1()
-                        .child(format!("Suggest {}", name.to_lowercase()))
-                        .child(div().text_size(px(12.)).text_color(theme::muted()).child(description)),
-                )
+        let segments = THRESHOLDS.map(|(percent, name, _)| {
+            div()
+                .id(("threshold", percent as usize))
+                .flex_1()
+                .h(px(26.))
+                .px(px(10.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(6.))
+                .cursor_pointer()
+                .text_size(px(13.))
+                .when(percent == chosen, |this| {
+                    this.bg(theme::selected()).text_color(theme::heading()).font_weight(FontWeight::SEMIBOLD)
+                })
+                .when(percent != chosen, |this| this.text_color(theme::soft()).hover(|style| style.text_color(theme::heading())))
+                .child(name)
                 .on_click(cx.listener(move |this, _, window, cx| {
                     theme::set_threshold(percent);
                     this.apply(theme::current_index(), theme::translucent(), theme::captions(), window, cx);
                 }))
         });
+        let outcome = THRESHOLDS.iter().find(|(percent, ..)| *percent == chosen).map_or("", |(.., outcome)| outcome);
+        let mut writing = vec![
+            toggle(
+                "autocomplete",
+                "Suggest how lines go on",
+                match complete::progress(cx) {
+                    Some(done) => format!("Downloading the model… {:.0}%", done * 100.),
+                    None => format!("Grey text after the caret, Tab accepts it. A {} model that runs offline", complete::SIZE),
+                },
+                theme::autocomplete(),
+            )
+            .on_click(cx.listener(|this, _, window, cx| this.toggle_autocomplete(window, cx)))
+            .into_any_element(),
+        ];
+        if theme::autocomplete() {
+            writing.push(
+                labeled(
+                    "thresholds",
+                    "How often",
+                    outcome,
+                    div().flex_none().w(px(240.)).p(px(3.)).flex().rounded(px(8.)).bg(theme::key()).children(segments),
+                )
+                .into_any_element(),
+            );
+            writing.push(
+                toggle(
+                    "learn",
+                    "Learn from what I take",
+                    "Keeps each suggestion, the text before it and whether you took it on this computer, and tunes \
+                     when to suggest to that",
+                    theme::learn(),
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    theme::set_learn(!theme::learn());
+                    this.apply(theme::current_index(), theme::translucent(), theme::captions(), window, cx);
+                }))
+                .into_any_element(),
+            );
+        }
         div()
             .absolute()
             .size_full()
@@ -181,9 +273,14 @@ impl Render for Settings {
             .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| cx.emit(SettingsEvent::Close)))
             .child(
                 div()
-                    .w(px(420.))
+                    .id("settings")
+                    .w(px(WIDTH))
                     .max_w_full()
-                    .p(px(8.))
+                    .max_h(window.viewport_size().height - px(96.))
+                    .overflow_y_scroll()
+                    .px(px(20.))
+                    .pt(px(16.))
+                    .pb(px(20.))
                     .flex()
                     .flex_col()
                     .rounded(px(12.))
@@ -193,17 +290,46 @@ impl Render for Settings {
                     .shadow_xl()
                     .text_size(px(14.))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(section("Theme"))
-                    .children(themes)
-                    .child(section("Window"))
                     .child(
-                        toggle("translucent", "See-through background", "Blurred where the system supports it", translucent)
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.apply(current, !translucent, captions, window, cx)
-                            })),
+                        div()
+                            .px(px(4.))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(16.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme::heading())
+                                    .child("Settings"),
+                            )
+                            .child(
+                                div()
+                                    .id("close")
+                                    .h(px(22.))
+                                    .px(px(7.))
+                                    .flex()
+                                    .items_center()
+                                    .rounded(px(5.))
+                                    .cursor_pointer()
+                                    .bg(theme::key())
+                                    .text_size(px(11.5))
+                                    .text_color(theme::soft())
+                                    .hover(|style| style.text_color(theme::heading()))
+                                    .child("Esc")
+                                    .on_click(cx.listener(|_, _, _, cx| cx.emit(SettingsEvent::Close))),
+                            ),
                     )
-                    .child(section("Images"))
-                    .child(
+                    .child(section("APPEARANCE"))
+                    .child(div().flex().gap(px(12.)).children(themes))
+                    .child(div().h(px(12.)))
+                    .child(group(vec![
+                        toggle("translucent", "See-through background", "Blurred where the system supports it", translucent)
+                            .on_click(cx.listener(move |this, _, window, cx| this.apply(current, !translucent, captions, window, cx)))
+                            .into_any_element(),
+                    ]))
+                    .child(section("IMAGES"))
+                    .child(group(vec![
                         toggle(
                             "captions",
                             "Describe added images",
@@ -213,36 +339,11 @@ impl Render for Settings {
                             },
                             captions,
                         )
-                        .on_click(cx.listener(|this, _, window, cx| this.toggle_captions(window, cx))),
-                    )
-                    .child(section("Writing"))
-                    .child(
-                        toggle(
-                            "autocomplete",
-                            "Suggest how lines go on",
-                            match complete::progress(cx) {
-                                Some(done) => format!("Downloading the model… {:.0}%", done * 100.),
-                                None => format!("Grey text after the caret, Tab accepts it. A {} model that runs offline", complete::SIZE),
-                            },
-                            theme::autocomplete(),
-                        )
-                        .on_click(cx.listener(|this, _, window, cx| this.toggle_autocomplete(window, cx))),
-                    )
-                    .when(theme::autocomplete(), |this| {
-                        this.children(thresholds).child(
-                            toggle(
-                                "learn",
-                                "Learn from what I take",
-                                "Keeps each suggestion, the text before it and whether you took it on this computer, and \
-                                 tunes when to suggest to that",
-                                theme::learn(),
-                            )
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                theme::set_learn(!theme::learn());
-                                this.apply(theme::current_index(), theme::translucent(), theme::captions(), window, cx);
-                            })),
-                        )
-                    }),
+                        .on_click(cx.listener(|this, _, window, cx| this.toggle_captions(window, cx)))
+                        .into_any_element(),
+                    ]))
+                    .child(section("WRITING"))
+                    .child(group(writing)),
             )
     }
 }

@@ -6,6 +6,7 @@ mod editor;
 mod find;
 mod fonts;
 mod grammar;
+mod icons;
 mod markdown;
 mod notes;
 mod palette;
@@ -18,6 +19,7 @@ use editor::{Editor, EditorEvent};
 use find::{Find, FindClosed};
 use futures::{FutureExt, future::Shared};
 use gpui::{prelude::*, *};
+use icons::icon;
 use notes::{Entry, Note};
 use palette::{Palette, PaletteEvent};
 use settings::{Settings, SettingsEvent};
@@ -500,18 +502,58 @@ impl Workspace {
         cx.notify();
     }
 
+    fn sidebar_toggle(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        div()
+            .id("toggle-sidebar")
+            .size(px(28.))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(6.))
+            .cursor_pointer()
+            .hover(|style| style.bg(theme::key()))
+            .child(icon("sidebar", 18.).text_color(theme::soft()))
+            .on_click(cx.listener(|this, _, window, cx| this.toggle_sidebar(&ToggleSidebar, window, cx)))
+    }
+
+    fn search_button(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        action_row("search", "Search", "secondary-k")
+            .when(self.sidebar, |row| row.bg(theme::background()).border_1().border_color(theme::border()))
+            .on_click(cx.listener(|this, _, window, cx| this.toggle_palette(&TogglePalette, window, cx)))
+    }
+
+    fn word_count(&self, cx: &App) -> Div {
+        let editor = self.editor.read(cx);
+        div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(7.))
+            .text_size(px(12.))
+            .text_color(theme::muted())
+            .when(self.note.is_dirty(editor.text()), |this| {
+                this.child(div().size(px(6.)).rounded_full().bg(theme::accent()))
+            })
+            .child(match editor.words() {
+                1 => "1 word".to_string(),
+                words => format!("{words} words"),
+            })
+    }
+
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let title = self.folder.file_name().map_or("/".into(), |name| name.to_string_lossy().into_owned());
-        // With drafts around, both groups get a heading.
-        let drafts = self.entries.iter().filter(|entry| entry.draft).count();
-        let headings = if drafts == 0 { 0 } else { 1 + (drafts < self.entries.len()) as usize };
+        let drafts = self.entries.partition_point(|entry| entry.draft);
+        let notes = self.entries.len() - drafts;
+        let draft_rows = drafts + usize::from(drafts > 0);
+        let headings = usize::from(drafts > 0) + usize::from(notes > 0);
         let rows = cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
             range
                 .map(|row| match row {
-                    _ if drafts == 0 => this.render_entry(row, cx).into_any_element(),
-                    0 => render_heading("Drafts").into_any_element(),
-                    _ if row == drafts + 1 => render_heading("Notes").into_any_element(),
-                    _ => this.render_entry(row - 1 - (row > drafts) as usize, cx).into_any_element(),
+                    0 if drafts > 0 => render_heading("DRAFTS", drafts).into_any_element(),
+                    _ if row < draft_rows => this.render_entry(row - 1, cx).into_any_element(),
+                    _ if row == draft_rows => render_heading("NOTES", notes).into_any_element(),
+                    _ => this.render_entry(row - headings, cx).into_any_element(),
                 })
                 .collect::<Vec<_>>()
         });
@@ -526,64 +568,82 @@ impl Workspace {
             .border_color(theme::border())
             .child(
                 div()
-                    .h(px(52.))
+                    .h(px(60.))
                     .flex_none()
                     .pl(px(20.))
-                    .pr(px(12.))
+                    .pr(px(14.))
                     .flex()
+                    .gap(px(10.))
                     .items_center()
-                    .justify_between()
+                    .child(icon("notebook", 22.).text_color(theme::accent()))
                     .child(
                         div()
+                            .flex_1()
                             .truncate()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme::text())
+                            .text_size(px(15.))
+                            .text_color(theme::heading())
                             .child(title),
                     )
-                    .child(
-                        div()
-                            .id("new")
-                            .size(px(26.))
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(6.))
-                            .cursor_pointer()
-                            .text_size(px(18.))
-                            .text_color(theme::muted())
-                            .hover(|style| style.bg(theme::active()).text_color(theme::text()))
-                            .child("+")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.new_note(&NewNote, window, cx)
-                            })),
-                    ),
+                    .child(self.sidebar_toggle(cx)),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .px(px(12.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(self.search_button(cx))
+                    .child(action_row("plus", "New note", "secondary-n").on_click(
+                        cx.listener(|this, _, window, cx| this.new_note(&NewNote, window, cx)),
+                    )),
             )
             .child(
                 uniform_list("notes", self.entries.len() + headings, rows)
                     .flex_1()
-                    .px(px(10.))
+                    .px(px(12.))
                     .pb(px(10.)),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .border_t_1()
+                    .border_color(theme::border())
+                    .pl(px(12.))
+                    .pr(px(20.))
+                    .py(px(9.))
+                    .child(
+                        action_row("settings", "Settings", "")
+                            .on_click(cx.listener(|this, _, window, cx| this.toggle_settings(&ToggleSettings, window, cx))),
+                    )
+                    .child(self.word_count(cx)),
             )
     }
 
     fn render_entry(&self, ix: usize, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let Entry { path, name, .. } = self.entries[ix].clone();
+        let Entry { path, name, draft } = self.entries[ix].clone();
         let active = path == self.note.path;
         let name = if active { self.title(cx) } else { name };
-        div().h(px(31.)).w_full().child(
+        let glyph = icon(if draft { "draft" } else { "note" }, 16.);
+        div().h(px(36.)).w_full().child(
             div()
                 .id(ix)
-                .h(px(29.))
+                .h(px(34.))
                 .px(px(10.))
                 .flex()
+                .gap(px(9.))
                 .items_center()
-                .rounded(px(6.))
+                .rounded(px(7.))
                 .cursor_pointer()
-                .text_color(if active { theme::heading() } else { theme::soft() })
-                .when(active, |this| this.bg(theme::active()))
-                .when(!active, |this| this.hover(|style| style.bg(theme::hover())))
-                .child(div().truncate().child(name))
+                .text_color(theme::soft())
+                .when(active, |this| this.bg(theme::active()).text_color(theme::heading()).font_weight(FontWeight::SEMIBOLD))
+                .when(!active, |this| this.hover(|style| style.bg(theme::hover()).text_color(theme::text())))
+                .child(glyph.text_color(if active { theme::accent() } else { theme::muted() }))
+                .child(div().flex_1().min_w_0().truncate().child(name))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.open(path.clone(), window, cx)
                 })),
@@ -591,23 +651,44 @@ impl Workspace {
     }
 }
 
-fn render_heading(name: &'static str) -> impl IntoElement {
+fn action_row(name: &'static str, label: &'static str, keys: &'static str) -> Stateful<Div> {
     div()
-        .h(px(31.))
+        .id(name)
+        .flex()
+        .items_center()
+        .gap(px(9.))
         .px(px(10.))
-        .pb(px(5.))
+        .h(px(34.))
+        .rounded(px(8.))
+        .cursor_pointer()
+        .text_color(theme::soft())
+        .hover(|style| style.bg(theme::hover()).text_color(theme::heading()))
+        .child(icon(name, 16.).text_color(if name == "plus" { theme::accent() } else { theme::soft() }))
+        .child(label)
+        .when(!keys.is_empty(), |row| {
+            row.child(div().flex_1()).child(
+                div().text_size(px(11.)).text_color(theme::muted()).child(commands::labels(keys).join("+")),
+            )
+        })
+}
+
+fn render_heading(name: &'static str, count: usize) -> impl IntoElement {
+    div()
+        .w_full()
+        .h(px(36.))
+        .px(px(10.))
+        .pb(px(6.))
         .flex()
         .items_end()
-        .text_size(px(11.5))
+        .justify_between()
+        .text_size(px(11.))
         .text_color(theme::muted())
-        .child(name)
+        .child(div().font_weight(FontWeight::SEMIBOLD).child(name))
+        .child(count.to_string())
 }
 
 impl Render for Workspace {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let editor = self.editor.read(cx);
-        let words = editor.words();
-        let dirty = self.note.is_dirty(editor.text());
         div()
             .size_full()
             .flex()
@@ -641,60 +722,27 @@ impl Render for Workspace {
                     .h_full()
                     .relative()
                     .bg(theme::background())
-                    .child(div().size_full().child(self.editor.clone()))
-                    .children(self.find.clone())
-                    // Floats over the editor so the note gets the full height; the title is in the window's.
-                    .child(
-                        div()
-                            .absolute()
-                            .bottom_0()
-                            .left_0()
-                            .right_0()
-                            .h(px(28.))
-                            .px(px(12.))
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(16.))
-                            .text_size(px(12.))
-                            .text_color(theme::muted())
-                            .child(
-                                div()
-                                    .truncate()
-                                    .px(px(8.))
-                                    .rounded(px(6.))
-                                    .bg(theme::background())
-                                    .text_color(theme::error())
-                                    .children(self.error.clone()),
-                            )
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(16.))
-                                    .px(px(8.))
-                                    .rounded(px(6.))
-                                    .bg(theme::background())
-                                    .when(dirty, |this| {
-                                        this.child(div().size(px(6.)).rounded_full().bg(theme::accent()))
-                                    })
-                                    .child(
-                                        div()
-                                            .id("search")
-                                            .cursor_pointer()
-                                            .hover(|style| style.text_color(theme::text()))
-                                            .child(format!("Search {}", commands::labels("secondary-k").join("+")))
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.toggle_palette(&TogglePalette, window, cx)
-                                            })),
-                                    )
-                                    .child(match words {
-                                        1 => "1 word".to_string(),
-                                        _ => format!("{words} words"),
-                                    }),
-                            ),
-                    ),
+                    .flex()
+                    .flex_col()
+                    .child(div().flex_1().min_h_0().child(self.editor.clone()))
+                    .when(!self.sidebar, |this| {
+                        this.child(
+                            div()
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .px(px(14.))
+                                .gap(px(6.))
+                                .child(self.sidebar_toggle(cx))
+                                .child(self.search_button(cx))
+                                .child(div().flex_1())
+                                .child(self.word_count(cx)),
+                        )
+                    })
+                    .when_some(self.error.clone(), |this, error| {
+                        this.child(div().flex_none().truncate().px(px(16.)).py(px(6.)).text_color(theme::error()).child(error))
+                    })
+                    .children(self.find.clone()),
             )
             .children(self.palette.clone())
             .children(self.settings.clone())
@@ -710,7 +758,7 @@ fn main() {
             std::process::exit(1);
         }
     };
-    fonts::application().run(move |cx| {
+    fonts::application().with_assets(icons::Icons).run(move |cx| {
         fonts::install(cx);
         theme::load();
         if theme::autocomplete() && complete::downloaded() {

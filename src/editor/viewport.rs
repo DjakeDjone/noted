@@ -1,7 +1,7 @@
 //! Positions of source lines, including a final boundary after the last line.
 //! Offscreen rows have estimated heights until they enter the viewport. Keep a
 //! visible line anchored while replacing estimates, especially on upward scroll.
-use super::{BOTTOM, Editor, Shaped, TOP, px, theme};
+use super::{BOTTOM, Editor, Shaped, px, theme};
 use gpui::{AnyElement, App, AvailableSpace, Bounds, ContentMask, Context, Pixels, Window, point, size};
 use std::{
     collections::{HashMap, VecDeque},
@@ -127,7 +127,7 @@ impl Editor {
             }
             let (font, height, above, below) = self.metrics(ix, line.content == line.end);
             let rows = ((line.end - line.content) as f32 * font * 0.5 / width).ceil().max(1.);
-            y += px(height * rows + if ix == 0 && self.field.is_none() { TOP } else { above } + below);
+            y += px(height * rows + above + below);
         }
         tops.push(y + if self.field.is_none() { px(BOTTOM) } else { Pixels::ZERO });
         self.list.tops = tops;
