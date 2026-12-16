@@ -11,6 +11,14 @@ use crate::{
 };
 use std::ops::Range;
 
+/// The markdown Noted understands; the editor, grammar checking and export all parse with it.
+pub const OPTIONS: Options = Options::ENABLE_STRIKETHROUGH
+    .union(Options::ENABLE_TABLES)
+    .union(Options::ENABLE_WIKILINKS)
+    .union(Options::ENABLE_MATH)
+    .union(Options::ENABLE_FOOTNOTES)
+    .union(Options::ENABLE_YAML_STYLE_METADATA_BLOCKS);
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Style {
     pub bold: bool,
@@ -19,7 +27,19 @@ pub struct Style {
     pub code: bool,
     pub link: bool,
     pub muted: bool,
+    pub math: bool,
+    pub tag: bool,
     pub syntax: Option<Token>,
+}
+
+/// The kind of an Obsidian callout, `> [!warning]`, which picks its color.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Callout {
+    Note,
+    Tip,
+    Warning,
+    Danger,
+    Quote,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -44,6 +64,8 @@ pub struct Hide {
     pub range: Range<usize>,
     pub reveal: Range<usize>,
     pub replace: String,
+    /// How `replace` looks.
+    pub style: Style,
 }
 
 #[derive(Clone, Debug)]
@@ -58,6 +80,7 @@ pub struct Line {
     pub end: usize,
     pub block: Block,
     pub quotes: usize,
+    pub callout: Option<Callout>,
     pub indent: usize,
     /// The list marker on this line and its source offset.
     pub marker: Option<(Marker, usize)>,
@@ -107,6 +130,8 @@ struct Segment {
 pub struct Display {
     pub text: String,
     segments: Vec<Segment>,
+    /// Replacement text that has a style of its own, by display range.
+    styled: Vec<(Range<usize>, Style)>,
 }
 
 struct OpenLink {
@@ -250,6 +275,7 @@ pub fn plain(src: &str) -> Doc {
             end: start + text.len(),
             block: Block::Text,
             quotes: 0,
+            callout: None,
             indent: 0,
             marker: None,
             images: Vec::new(),
@@ -269,10 +295,6 @@ pub fn plain(src: &str) -> Doc {
 impl Builder<'_> {
     fn run(&mut self) {
         let src = self.src;
-        let options = Options::ENABLE_STRIKETHROUGH
-            | Options::ENABLE_TABLES
-            | Options::ENABLE_WIKILINKS
-            | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS;
         let mut lists: Vec<Option<u64>> = Vec::new();
         let mut open: Vec<OpenLink> = Vec::new();
         let mut table: Option<(Range<usize>, Vec<Alignment>, Vec<TableRow>)> = None;
@@ -280,7 +302,7 @@ impl Builder<'_> {
         let mut script = None;
         let mut text_end = usize::MAX;
 
-        for (event, range) in Parser::new_ext(src, options).into_offset_iter() {
+        for (event, range) in Parser::new_ext(src, OPTIONS).into_offset_iter() {
             if !matches!(event, Event::End(_)) {
                 for link in &mut open {
                     let child = link.child.get_or_insert(range.clone());
@@ -289,8 +311,31 @@ impl Builder<'_> {
             }
             match event {
                 Event::Start(Tag::BlockQuote(_)) => {
+                    let callout = self.callout(&range);
                     for ix in self.covered(&range) {
-                        self.doc.lines[ix].quotes += 1;
+                        let line = &mut self.doc.lines[ix];
+                        line.quotes += 1;
+                        line.callout = line.callout.or(callout);
+                    }
+                }
+                Event::InlineMath(tex) | Event::DisplayMath(tex) => {
+                    let style = Style { math: true, ..Style::default() };
+                    self.replace(range.clone(), &crate::math::unicode(&tex), style);
+                }
+                Event::FootnoteReference(label) => {
+                    let style = Style { link: true, ..Style::default() };
+                    self.replace(range.clone(), &footnote(&label), style);
+                    self.doc.links.push(Link { range, target: format!("[^{label}]:"), wiki: false });
+                }
+                Event::Start(Tag::FootnoteDefinition(label)) => {
+                    let text = &src[range.clone()];
+                    let mark = format!("[^{label}]:");
+                    if text.starts_with(&mark) {
+                        let width = mark.len() + leading(&text[mark.len()..], ' ');
+                        let line = self.line_at(range.start);
+                        let reveal = range.start..self.doc.lines[line].end;
+                        let shown = format!("{} ", footnote(&label));
+                        self.hide_as(range.start..range.start + width, reveal, &shown, Style { muted: true, ..Style::default() });
                     }
                 }
                 Event::Start(Tag::List(first)) => lists.push(first),
@@ -400,6 +445,7 @@ impl Builder<'_> {
                     text_end = range.end;
                     if open.is_empty() {
                         self.bare_urls(&range);
+                        self.tags(&range);
                     }
                 }
                 _ => {}
@@ -439,14 +485,64 @@ impl Builder<'_> {
     }
 
     fn hide(&mut self, range: Range<usize>, reveal: Range<usize>, replace: &str) {
+        self.hide_as(range, reveal, replace, Style::default());
+    }
+
+    /// Hides `range`, showing `replace` in its place on the first line it covers.
+    fn hide_as(&mut self, range: Range<usize>, reveal: Range<usize>, replace: &str, style: Style) {
         self.style(&range, |style| style.muted = true);
+        let mut replace = Some(replace.to_string());
         self.per_line(&range, |line, part| {
             line.hides.push(Hide {
                 range: part,
                 reveal: reveal.clone(),
-                replace: replace.to_string(),
+                replace: replace.take().unwrap_or_default(),
+                style,
             })
         });
+    }
+
+    /// Shows `range` as `text` until the selection touches it.
+    fn replace(&mut self, range: Range<usize>, text: &str, style: Style) {
+        self.hide_as(range.clone(), range, text, style);
+    }
+
+    /// The kind of callout a quote starts with, `> [!tip] Title`, whose marker is then hidden.
+    fn callout(&mut self, range: &Range<usize>) -> Option<Callout> {
+        let line = &self.doc.lines[self.line_at(range.start)];
+        let (start, end) = (line.start, line.end);
+        let text = &self.src[start..end];
+        let at = start + text.len() - text.trim_start_matches(['>', ' ', '\t']).len();
+        let rest = &self.src[at..end];
+        let name: String = rest.strip_prefix("[!")?.chars().take_while(|c| c.is_alphanumeric() || *c == '-').collect();
+        let marker = &rest[2 + name.len()..];
+        let close = marker.strip_prefix(']')?;
+        let fold = leading(close, '+').max(leading(close, '-'));
+        let width = 3 + name.len() + fold + leading(&close[fold..], ' ');
+        let lower = name.to_lowercase();
+        let kind = match lower.as_str() {
+            "tip" | "hint" | "important" | "success" | "check" | "done" => Callout::Tip,
+            "question" | "help" | "faq" | "warning" | "caution" | "attention" => Callout::Warning,
+            "failure" | "fail" | "missing" | "danger" | "error" | "bug" => Callout::Danger,
+            "quote" | "cite" | "example" => Callout::Quote,
+            _ => Callout::Note,
+        };
+        // Without a title, the kind is the title.
+        let title = at + width == end;
+        let shown = if title { lower[..1].to_uppercase() + &lower[1..] } else { String::new() };
+        let bold = Style { bold: true, ..Style::default() };
+        self.hide_as(at..at + width, at..end, &shown, bold);
+        self.style(&(at + width..end), |style| style.bold = true);
+        Some(kind)
+    }
+
+    /// Styles `#tags` in a run of text.
+    fn tags(&mut self, text: &Range<usize>) {
+        for (ix, _) in self.src[text.clone()].match_indices('#') {
+            if let Some(end) = tag_end(self.src, text.start + ix) {
+                self.style(&(text.start + ix..end), |style| style.tag = true);
+            }
+        }
     }
 
     fn delimited(&mut self, range: &Range<usize>, width: usize, set: impl Fn(&mut Style)) {
@@ -503,8 +599,8 @@ impl Builder<'_> {
                 return;
             }
             let hide = line.start + text.len() - bar..line.end;
-            for ix in covered.start..underline {
-                self.doc.lines[ix].block = Block::Heading(level);
+            for line in &mut self.doc.lines[covered.start..underline] {
+                line.block = Block::Heading(level);
             }
             self.hide(hide, range.start..range.start + self.src[range.clone()].trim_end().len(), "");
         }
@@ -665,7 +761,7 @@ impl Builder<'_> {
             let line = &mut self.doc.lines[row.line];
             for (gap, replace) in gaps {
                 line.spans.push((gap.clone(), Style { muted: true, ..Style::default() }));
-                line.hides.push(Hide { range: gap, reveal: range.clone(), replace });
+                line.hides.push(Hide { range: gap, reveal: range.clone(), replace, style: Style::default() });
             }
         }
     }
@@ -762,7 +858,11 @@ impl Line {
                 continue;
             }
             display.copy(src, pos..hide.range.start);
+            let start = display.text.len();
             display.text.push_str(&hide.replace);
+            if !hide.replace.is_empty() && hide.style != Style::default() {
+                display.styled.push((start..display.text.len(), hide.style));
+            }
             pos = hide.range.end;
         }
         display.copy(src, pos..self.end);
@@ -781,9 +881,19 @@ impl Line {
             _ if len > 0 => runs.push((len, style)),
             _ => {}
         };
+        // Text between segments is a replacement.
+        let gap = |from: usize, to: usize, push: &mut dyn FnMut(usize, Style)| {
+            let mut at = from;
+            for (range, style) in display.styled.iter().filter(|(range, _)| from <= range.start && range.end <= to) {
+                push(range.start - at, Style::default());
+                push(range.len(), *style);
+                at = range.end;
+            }
+            push(to - at, Style::default());
+        };
         let mut pos = 0;
         for segment in &display.segments {
-            push(segment.display.start - pos, Style::default());
+            gap(pos, segment.display.start, &mut push);
             pos = segment.display.end;
             let source = &segment.source;
             let mut cuts = vec![source.start, source.end];
@@ -802,13 +912,15 @@ impl Line {
                         style.code |= other.code;
                         style.link |= other.link;
                         style.muted |= other.muted;
+                        style.math |= other.math;
+                        style.tag |= other.tag;
                         style.syntax = style.syntax.or(other.syntax);
                     }
                 }
                 push(display.to_display(pair[1]) - display.to_display(pair[0]), style);
             }
         }
-        push(display.text.len() - pos, Style::default());
+        gap(pos, display.text.len(), &mut push);
         runs
     }
 }
@@ -858,6 +970,27 @@ impl Display {
             segment.source.start
         }
     }
+}
+
+/// A footnote's label as it shows: `[^2]` is a superscript ², `[^note]` stays a word.
+fn footnote(label: &str) -> String {
+    const DIGITS: [char; 10] = ['⁰', '¹', '²', '³', '⁴', '⁵', '⁶', '⁷', '⁸', '⁹'];
+    if label.bytes().all(|b| b.is_ascii_digit()) {
+        label.bytes().map(|b| DIGITS[usize::from(b - b'0')]).collect()
+    } else {
+        format!("[{label}]")
+    }
+}
+
+/// Where the `#tag` starting at `ix` ends: after a space or the line's start, made of letters, digits,
+/// `_`, `-` and `/`, and not only digits, so `#1` and `# heading` aren't tags.
+pub fn tag_end(src: &str, ix: usize) -> Option<usize> {
+    let before = src[..ix].chars().next_back();
+    if src.as_bytes().get(ix) != Some(&b'#') || before.is_some_and(|c| !c.is_whitespace()) {
+        return None;
+    }
+    let name = src[ix + 1..].split(|c: char| !(c.is_alphanumeric() || "_-/".contains(c))).next()?;
+    name.contains(|c: char| !c.is_ascii_digit()).then_some(ix + 1 + name.len())
 }
 
 fn leading(text: &str, c: char) -> usize {
@@ -977,6 +1110,41 @@ mod tests {
     }
 
     #[test]
+    fn math_footnotes_callouts_and_tags() {
+        assert_eq!(shown("a $x^2$ b $$\\alpha$$", None), ["a x² b α"]);
+        assert_eq!(shown("a $x^2$ b", Some(3)), ["a $x^2$ b"]);
+        assert_eq!(shown("costs $5 and $6", None), ["costs $5 and $6"]);
+        let src = "Fact[^1] and[^why].\n\n[^1]: Source\n[^why]: Because";
+        assert_eq!(shown(src, None), ["Fact¹ and[why].", "", "¹ Source", "[why] Because"]);
+        let links = parse(src).links;
+        assert_eq!(links.iter().map(|link| link.target.as_str()).collect::<Vec<_>>(), ["[^1]:", "[^why]:"]);
+        assert_eq!(shown("Not[^3] defined", None), ["Not[^3] defined"]);
+
+        let src = "> [!WARNING]\n> Hot\n\n> [!tip]- Be kind\n> x\n\n> plain";
+        assert_eq!(shown(src, None), ["Warning", "Hot", "", "Be kind", "x", "", "plain"]);
+        let kinds: Vec<_> = parse(src).lines.iter().map(|line| line.callout).collect();
+        let (w, t) = (Some(Callout::Warning), Some(Callout::Tip));
+        assert_eq!(kinds, [w, w, None, t, t, None, None]);
+
+        let tags = |src: &str| {
+            let doc = parse(src);
+            let line = &doc.lines[0];
+            let display = line.display(src, None);
+            let mut at = 0;
+            let mut found = Vec::new();
+            for (len, style) in line.runs(&display) {
+                if style.tag {
+                    found.push(display.text[at..at + len].to_string());
+                }
+                at += len;
+            }
+            found
+        };
+        assert_eq!(tags("#work and #home/kids, not#this #1 # or `#code`"), ["#work", "#home/kids"]);
+        assert_eq!(tags("[#x](y) https://a.org/#b"), Vec::<String>::new());
+    }
+
+    #[test]
     fn finds_link_targets() {
         let src = "[a](b.md) [[Note]] see https://x.org/a_b_c. <https://y.org>";
         let links = parse(src).links;
@@ -993,7 +1161,7 @@ mod tests {
         let src = "# Title\n\nSome *text* with [a](b) and https://x.org.\nMore text\n===\n\n- item one\n\
                    - [ ] task `code`\n\n    indented\n\nfirst para\n\n1. first\n\n2. second\n\nafter\n\n> quote\n\
                    > more\n\nnext\n\n```rs\nlet a = 1;\n\nb\n```\n\n```mermaid\ngraph TD\nA-->B\n```\n\nc\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n\
-                   Last para ![img|20](i.png) é🙂\n\nTail line\nEnd\n---\n\nz";
+                   Last para ![img|20](i.png) é🙂 $x^2$ #tag\n\n> [!tip] Title\n> body\n\nTail line\nEnd\n---\n\nz";
         let same = |updated: &Doc, src: &str| {
             let full = parse(src);
             assert_eq!(format!("{:?}", updated.lines), format!("{:?}", full.lines), "{src:?}");
@@ -1001,7 +1169,7 @@ mod tests {
             assert_eq!(updated.words, full.words, "{src:?}");
         };
         let boundaries: Vec<usize> = (0..=src.len()).filter(|ix| src.is_char_boundary(*ix)).collect();
-        let inserts = ["x", "\n", "\n\n", "```", "```\n", "- ", "# ", "> ", "|", "\t", "    ", "===\n", "a\n\nb", "🙂", "<pre>"];
+        let inserts = ["x", "\n", "\n\n", "```", "```\n", "- ", "# ", "> ", "|", "\t", "    ", "===\n", "a\n\nb", "🙂", "<pre>", "$", "#", "[!note]", "[^1]"];
         for &at in &boundaries {
             for insert in inserts {
                 let mut doc = parse(src);
@@ -1030,7 +1198,8 @@ mod tests {
     #[test]
     fn every_prefix_is_consistent() {
         let src = "---\na: b\n---\n# Hé *x*\n\n- [ ] **b** `c`\n\t1. ~~é~~\n\n> - q\n> ```js\n>   a\n> ```\n\n\
-                   | a | b |\n|:-:|---|\n| `x` | [l](u) |\n| 🙂 |\n\nT\n===\n<div>\n\n![[i.png]] [[a|b]] [r][z] \\\\*\r\n***\n[z]: u";
+                   | a | b |\n|:-:|---|\n| `x` | [l](u) |\n| 🙂 |\n\nT\n===\n<div>\n\n![[i.png]] [[a|b]] [r][z] \\\\*\r\n***\n\
+                   > [!warning]- Mind\n> $$a\n> b$$ #t[^n]\n\n[^n]: note\n[z]: u";
         for end in (0..=src.len()).filter(|end| src.is_char_boundary(*end)) {
             let src = &src[..end];
             let doc = parse(src);

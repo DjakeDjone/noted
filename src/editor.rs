@@ -5,7 +5,9 @@ use crate::{
     diagram::{self, Diagram, Drawn, Shake},
     fonts, grammar,
     icons::icon,
-    markdown::{self, Block, Display, Doc, Line, Marker},
+    markdown::{self, Block, Callout, Display, Doc, Line, Marker},
+    notes::Entry,
+    palette::{self, Heading, opening},
     script::Language,
     syntax::Token,
     theme::{self, px},
@@ -36,6 +38,8 @@ const BOTTOM: f32 = 220.;
 // Leave a little context when following the caret.
 const SCROLL_MARGIN: f32 = 36.;
 const BLINK: Duration = Duration::from_millis(530);
+/// How long a new suggestion takes to fade in, so it reads as a hint rather than typed text.
+const SUGGESTION_FADE: Duration = Duration::from_millis(100);
 const FLASH: Duration = Duration::from_millis(900);
 const GLIDE: Duration = Duration::from_millis(150);
 /// One mouse wheel line, and how long a wheel step takes.
@@ -166,12 +170,19 @@ pub enum EditorEvent {
     Failed(String),
 }
 
+/// The list under a `:name` or a `[[link` being typed.
 struct Picker {
-    /// Where the `:name` starts.
+    /// Where the `:name` or `[[` starts.
     start: usize,
-    /// Each emoji with the name it matched.
-    emojis: Vec<(&'static str, &'static str)>,
+    choices: Vec<Choice>,
     selected: usize,
+}
+
+struct Choice {
+    shown: SharedString,
+    hint: SharedString,
+    /// What takes the place of the `:name` or `[[link`.
+    insert: String,
 }
 
 struct Edit {
@@ -296,8 +307,14 @@ pub struct Editor {
     histories: HashMap<PathBuf, History>,
     /// Grey text the model suggests after the caret, and where it goes. Tab accepts it.
     suggestion: Option<(usize, String)>,
-    /// The emoji list under a `:name` being typed.
+    /// When the model last came up with a suggestion, for its fade-in.
+    suggested: Instant,
+    /// Targets of images whose alt text the model is writing.
+    describing: Vec<String>,
+    /// The emoji list under a `:name` being typed, or the notes under a `[[link`.
     picker: Option<Picker>,
+    /// Notes a `[[link` can name.
+    notes: Vec<Entry>,
     /// The pending suggestion; replacing it drops the old one.
     suggesting: Task<()>,
     /// Grammar and spelling mistakes, sorted, drawn with a wavy underline.
@@ -413,7 +430,10 @@ impl Editor {
             path: PathBuf::new(),
             histories: HashMap::new(),
             suggestion: None,
+            suggested: Instant::now(),
+            describing: Vec::new(),
             picker: None,
+            notes: Vec::new(),
             suggesting: Task::ready(()),
             mistakes: Vec::new(),
             checking: Task::ready(()),
@@ -446,6 +466,26 @@ impl Editor {
 
     pub fn words(&self) -> usize {
         self.doc.words
+    }
+
+    /// The notes that typing `[[` offers.
+    pub fn set_notes(&mut self, notes: &[Entry]) {
+        self.notes = notes.iter().filter(|note| !note.draft).cloned().collect();
+    }
+
+    /// The note's headings, for jumping to them.
+    pub fn headings(&self) -> Vec<Heading> {
+        self.doc
+            .lines
+            .iter()
+            .filter_map(|line| {
+                let Block::Heading(level) = line.block else { return None };
+                let name = line.display(&self.text, None).text.trim().to_string();
+                let source = &self.text[line.content..line.end];
+                let start = line.end - source.trim_start_matches('#').trim_start().len();
+                (!name.is_empty()).then_some(Heading { name, level, range: start..line.end })
+            })
+            .collect()
     }
 
     /// Opens the note at `path`. Its undo steps from earlier are kept, and changes made elsewhere
@@ -581,6 +621,7 @@ impl Editor {
             if let Ok(Some(text)) = answer.await {
                 this.update(cx, |this, cx| {
                     this.suggestion = Some((at, text));
+                    this.suggested = Instant::now();
                     cx.notify();
                 })
                 .ok();
@@ -759,7 +800,7 @@ impl Editor {
     fn on_move(&mut self, action: &Move, window: &mut Window, cx: &mut Context<Self>) {
         let vertical = matches!(action.motion, Motion::Up | Motion::Down);
         if let Some(picker) = self.picker.as_mut().filter(|_| vertical && !action.select) {
-            let count = picker.emojis.len();
+            let count = picker.choices.len();
             let step = if action.motion == Motion::Up { count - 1 } else { 1 };
             picker.selected = (picker.selected + step) % count;
             return cx.notify();
@@ -1062,26 +1103,74 @@ impl Editor {
             .filter_map(|emoji| emoji.shortcodes().filter_map(|code| Some((rank(code)?, code, emoji.as_str()))).min())
             .collect();
         found.sort_by_key(|(rank, ..)| *rank);
-        let emojis: Vec<_> = found.into_iter().take(8).map(|(_, code, emoji)| (code, emoji)).collect();
-        if !emojis.is_empty() {
-            fonts::ensure(&emojis.iter().map(|(_, emoji)| *emoji).collect::<String>(), cx);
-            self.picker = Some(Picker { start, emojis, selected: 0 });
+        let choices: Vec<_> = found
+            .into_iter()
+            .take(8)
+            .map(|(_, code, emoji)| Choice { shown: emoji.into(), hint: format!(":{code}:").into(), insert: emoji.into() })
+            .collect();
+        if !choices.is_empty() {
+            fonts::ensure(&choices.iter().map(|choice| choice.insert.as_str()).collect::<String>(), cx);
+            self.picker = Some(Picker { start, choices, selected: 0 });
         }
         cx.notify();
     }
 
-    /// Puts the picker's `ix`th emoji in place of the `:name`.
-    fn take_emoji(&mut self, ix: usize, cx: &mut Context<Self>) {
+    /// Lists the notes whose name fits the `[[link` being typed before the caret.
+    fn pick_note(&mut self, cx: &mut Context<Self>) {
+        let at = self.head;
+        if self.picker.is_some() || self.anchor != at || self.marked.is_some() || !self.prose(at) {
+            return;
+        }
+        let line = &self.doc.lines[self.doc.line_at(at)];
+        let before = &self.text[line.start..at];
+        let Some(open) = before.rfind("[[") else { return };
+        let typed = &before[open + 2..];
+        if typed.contains([']', '|', '#']) {
+            return;
+        }
+        let mut found: Vec<_> = self
+            .notes
+            .iter()
+            .filter_map(|note| Some((palette::fuzzy(typed, &note.name)?.0, note)))
+            .collect();
+        found.sort_by_key(|(score, _)| -score);
+        let choices: Vec<_> = found
+            .into_iter()
+            .take(8)
+            .map(|(_, note)| {
+                // A name in more than one folder needs its folder.
+                let twins = self.notes.iter().filter(|other| other.name.eq_ignore_ascii_case(&note.name)).count();
+                let name = if twins > 1 && !note.folder.is_empty() { format!("{}/{}", note.folder, note.name) } else { note.name.clone() };
+                Choice { shown: note.name.clone().into(), hint: note.folder.clone().into(), insert: format!("[[{name}]]") }
+            })
+            .collect();
+        if !choices.is_empty() {
+            self.picker = Some(Picker { start: line.start + open, choices, selected: 0 });
+        }
+        cx.notify();
+    }
+
+    fn pick(&mut self, cx: &mut Context<Self>) {
+        self.pick_emoji(cx);
+        self.pick_note(cx);
+    }
+
+    /// Puts the picker's `ix`th choice in place of the `:name` or `[[link`.
+    fn take(&mut self, ix: usize, cx: &mut Context<Self>) {
         let Some(picker) = self.picker.take() else { return };
-        let emoji = picker.emojis[ix].1;
-        let end = picker.start + emoji.len();
-        self.step(picker.start..self.head, emoji, (end, end), cx);
+        let insert = &picker.choices[ix].insert;
+        let mut end = self.head;
+        if insert.starts_with("[[") && self.text[end..].starts_with("]]") {
+            end += 2;
+        }
+        let caret = picker.start + insert.len();
+        self.step(picker.start..end, insert, (caret, caret), cx);
     }
 
     /// The emoji picker, below the caret, or above it near the window's bottom.
     fn render_picker(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
         let (picker, caret) = (self.picker.as_ref()?, self.caret_bounds?);
-        let rows = picker.emojis.iter().enumerate().map(|(ix, (code, emoji))| {
+        let rows = picker.choices.iter().enumerate().map(|(ix, choice)| {
             let selected = ix == picker.selected;
             div()
                 .id(ix)
@@ -1094,10 +1183,10 @@ impl Editor {
                 .when(!selected, |this| this.hover(|style| style.bg(theme::raised())))
                 .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
-                    this.take_emoji(ix, cx);
+                    this.take(ix, cx);
                 }))
-                .child(*emoji)
-                .child(div().text_color(theme::muted()).child(format!(":{code}:")))
+                .child(choice.shown.clone())
+                .child(div().text_color(theme::muted()).child(choice.hint.clone()))
         });
         let list = div()
             .occlude()
@@ -1174,7 +1263,7 @@ impl Editor {
         let line = &self.doc.lines[self.doc.line_at(self.head)];
         if self.head > line.content || line.content == line.start {
             self.remove(self.previous(self.head)..self.head, cx);
-            return self.pick_emoji(cx);
+            return self.pick(cx);
         }
         // At the start of a list item or quote: step out of it one level at a time.
         match line.marker {
@@ -1213,7 +1302,7 @@ impl Editor {
 
     fn newline(&mut self, _: &Newline, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(picker) = &self.picker {
-            return self.take_emoji(picker.selected, cx);
+            return self.take(picker.selected, cx);
         }
         let selection = self.selection();
         let ix = self.doc.line_at(selection.start);
@@ -1469,7 +1558,7 @@ impl Editor {
 
     fn indent(&mut self, _: &Indent, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(picker) = &self.picker {
-            return self.take_emoji(picker.selected, cx);
+            return self.take(picker.selected, cx);
         }
         if let Some((at, text)) = self.suggestion.take() {
             complete::outcome(true);
@@ -1577,6 +1666,7 @@ impl Editor {
     /// unless that link is gone by then.
     fn describe(&mut self, link: String, near: usize, bytes: Vec<u8>, cx: &mut Context<Self>) {
         let directory = self.directory.clone();
+        self.describing.push(link.clone());
         // Waits for the model if it is still downloading.
         let download = caption::download(cx);
         let caption = cx.background_spawn(async move {
@@ -1585,18 +1675,25 @@ impl Editor {
         });
         cx.spawn(async move |this, cx| {
             let caption = caption.await;
-            this.update(cx, |this, cx| match caption {
-                Ok(caption) => {
-                    let link = format!("![]({link})");
-                    let found = this.text.match_indices(&link).map(|(at, _)| at).min_by_key(|at| at.abs_diff(near));
-                    let Some(at) = found.filter(|_| this.directory == directory) else { return };
-                    let at = at + 2;
-                    let alt: String = caption.trim_end_matches('.').chars().filter(|c| !"[]\\".contains(*c)).collect();
-                    let shift = |offset: usize| if offset >= at { offset + alt.len() } else { offset };
-                    this.step(at..at, &alt, (shift(this.anchor), shift(this.head)), cx);
-                    this.autoscroll = false;
+            this.update(cx, |this, cx| {
+                // One entry per request, so the same image described twice keeps its label until both finish.
+                if let Some(ix) = this.describing.iter().position(|target| *target == link) {
+                    this.describing.swap_remove(ix);
                 }
-                Err(error) => cx.emit(EditorEvent::Failed(format!("Can't describe the image: {error}"))),
+                cx.notify();
+                match caption {
+                    Ok(caption) => {
+                        let link = format!("![]({link})");
+                        let found = this.text.match_indices(&link).map(|(at, _)| at).min_by_key(|at| at.abs_diff(near));
+                        let Some(at) = found.filter(|_| this.directory == directory) else { return };
+                        let at = at + 2;
+                        let alt: String = caption.trim_end_matches('.').chars().filter(|c| !"[]\\".contains(*c)).collect();
+                        let shift = |offset: usize| if offset >= at { offset + alt.len() } else { offset };
+                        this.step(at..at, &alt, (shift(this.anchor), shift(this.head)), cx);
+                        this.autoscroll = false;
+                    }
+                    Err(error) => cx.emit(EditorEvent::Failed(format!("Can't describe the image: {error}"))),
+                }
             })
             .ok();
         })
@@ -1871,7 +1968,16 @@ impl Editor {
         if let Some(link) = drag.link.filter(|_| self.anchor == self.head) {
             (self.anchor, self.head) = drag.before;
             let link = &self.doc.links[link];
-            cx.emit(EditorEvent::OpenLink { target: link.target.clone(), wiki: link.wiki });
+            // A footnote leads to where it's written out.
+            if link.target.starts_with("[^") && link.target.ends_with("]:") {
+                let found = self.text.match_indices(&link.target).find(|(ix, _)| *ix == 0 || self.text.as_bytes()[ix - 1] == b'\n');
+                if let Some((ix, _)) = found {
+                    let end = self.doc.lines[self.doc.line_at(ix)].end;
+                    return self.show(ix..end, cx);
+                }
+            } else {
+                cx.emit(EditorEvent::OpenLink { target: link.target.clone(), wiki: link.wiki });
+            }
         } else {
             self.reveal = Some(self.selection());
         }
@@ -1977,9 +2083,9 @@ impl Editor {
                         Token::String | Token::Number => theme::code(),
                         Token::Comment => theme::muted(),
                     }
-                } else if style.link {
+                } else if style.link || style.tag {
                     theme::accent()
-                } else if style.code {
+                } else if style.math || style.code {
                     theme::code()
                 } else if heading || header || style.bold {
                     theme::heading()
@@ -2028,7 +2134,7 @@ impl Editor {
             runs.push(TextRun {
                 len: suggestion.len(),
                 font: runs.last().map_or_else(|| font(fonts::TEXT), |run| run.font.clone()),
-                color: theme::muted().into(),
+                color: Hsla::from(theme::muted()).opacity(self.suggested.elapsed().div_duration_f32(SUGGESTION_FADE).min(1.)),
                 background_color: None,
                 underline: None,
                 strikethrough: None,
@@ -2394,8 +2500,9 @@ impl Editor {
         })
     }
 
-    fn render_script_output(&self, ix: usize, left: Pixels, cx: &mut Context<Self>) -> Option<Div> {
+    fn render_script_output(&self, ix: usize, left: Pixels, cx: &mut Context<Self>) -> Option<AnimationElement<Div>> {
         let run = self.script_run.as_ref().filter(|run| self.doc.line_at(run.block.end) == ix)?;
+        let running = matches!(run.state, ScriptState::Running { .. });
         let (status, output, failed, button) = match &run.state {
             ScriptState::Running { .. } => ("Running…", None, false, "Stop"),
             ScriptState::Finished { status, output, failed } => {
@@ -2428,7 +2535,11 @@ impl Editor {
                         .child(
                             div()
                                 .text_color(if failed { theme::error() } else { theme::text() })
-                                .child(status.to_string()),
+                                .child(status.to_string())
+                                .map(|status| match running {
+                                    true => status.with_animation("script-running", pulse(), |status, t| status.opacity(t)).into_any_element(),
+                                    false => status.into_any_element(),
+                                }),
                         )
                         .child(
                             div()
@@ -2459,7 +2570,8 @@ impl Editor {
                         .font_family(fonts::MONO)
                         .whitespace_nowrap()
                         .child(output)
-                })),
+                }))
+                .with_animation("script-output", opening(), |panel, t| panel.opacity(t)),
         )
     }
 
@@ -2520,9 +2632,17 @@ impl Editor {
                 .child(div().w(column).flex_none().children(diagram))
                 .into_any_element();
         }
+        // While a new suggestion fades in, its line is shaped again each frame.
+        let (start, end) = (self.doc.lines[ix].start, self.doc.lines[ix].end);
+        if self.suggested.elapsed() < SUGGESTION_FADE && self.suggestion.as_ref().is_some_and(|(at, _)| (start..=end).contains(at)) {
+            self.list.shaped.remove(&ix);
+            window.request_animation_frame();
+        }
         let shaped = if let Some(shaped) = self.list.shaped.get(&ix) {
             shaped.clone()
         } else {
+            // Math and footnotes show characters the note doesn't have.
+            fonts::ensure(&self.doc.lines[ix].display(&self.text, self.reveal.as_ref()).text, cx);
             let shaped = Rc::new(self.shape(ix, window));
             self.list.shaped.insert(ix, shaped.clone());
             shaped
@@ -2678,6 +2798,20 @@ impl Editor {
                         .h(gpui::px(height * scale))
                         .cursor(CursorStyle::OpenHand)
                         .child(img(path).size_full().rounded(px(8.)))
+                        .when(self.describing.contains(&image.target), |this| {
+                            let pill = div()
+                                .absolute()
+                                .left(px(8.))
+                                .bottom(px(8.))
+                                .px(px(8.))
+                                .py(px(2.))
+                                .rounded(px(6.))
+                                .bg(theme::surface())
+                                .text_size(px(12.))
+                                .text_color(theme::soft())
+                                .child("Describing…");
+                            this.child(pill.with_animation(("describing", n), pulse(), |pill, t| pill.opacity(t)))
+                        })
                         .when(selected, |this| {
                             let outline = div().absolute().inset_0().rounded(px(8.)).border_2();
                             this.child(outline.border_color(theme::accent()))
@@ -2725,6 +2859,7 @@ impl Editor {
         let block = line.block;
         let quotes = line.quotes;
         let quote_edges = (quotes > 0).then(|| self.quote_edges(ix));
+        let callout = line.callout.map(callout_color);
         let hidden_rule = block == Block::Rule && shaped.display.text.is_empty();
         let placeholder = self.text.is_empty().then(|| {
             div()
@@ -2751,11 +2886,12 @@ impl Editor {
                     let top = if ix == 0 { px(TOP) } else { px(0.) };
                     let height = shaped.height - top;
                     let panel = Bounds::new(point(px(0.), top), size(bounds.size.width, height));
-                    let tint = Hsla::from(theme::accent()).opacity(0.06);
+                    let color = callout.unwrap_or(theme::accent().into());
+                    let tint = color.opacity(if callout.is_some() { 0.1 } else { 0.06 });
                     window.paint_quad(fill(at(panel), tint).corner_radii(corners(first, last)));
                     for depth in 0..quotes {
                         let bar = Bounds::new(point(px(QUOTE) * depth as f32, top), size(px(3.), height));
-                        window.paint_quad(fill(at(bar), if depth == 0 { theme::accent() } else { theme::accent_line() }));
+                        window.paint_quad(fill(at(bar), if depth == 0 { color } else { color.opacity(0.33) }));
                     }
                 }
                 match block {
@@ -2975,7 +3111,7 @@ impl EntityInputHandler for Editor {
         if new == ":" {
             self.emojify(cx);
         }
-        self.pick_emoji(cx);
+        self.pick(cx);
         match rest {
             Some(rest) => self.suggestion = Some(rest),
             None if self.picker.is_none() => self.suggest(cx),
@@ -3042,6 +3178,22 @@ fn shortcode(before: &str) -> Option<(usize, &str)> {
     let start = rest.strip_suffix(':')?.len();
     let opens = rest[..start].chars().next_back().is_none_or(char::is_whitespace);
     (opens && rest.len() < before.len()).then_some((start, &before[rest.len()..]))
+}
+
+/// Breathes while something works in the background.
+fn pulse() -> Animation {
+    Animation::new(Duration::from_millis(1200)).repeat().with_easing(pulsating_between(0.4, 1.))
+}
+
+/// A callout's color, the same in every theme.
+fn callout_color(kind: Callout) -> Hsla {
+    match kind {
+        Callout::Note => theme::accent().into(),
+        Callout::Tip => rgb(0x3aa876).into(),
+        Callout::Warning => rgb(0xe0913a).into(),
+        Callout::Danger => theme::error().into(),
+        Callout::Quote => theme::muted().into(),
+    }
 }
 
 fn line_rects(shaped: &Shaped, line: &Line, range: &Range<usize>) -> Vec<Bounds<Pixels>> {
@@ -3268,10 +3420,10 @@ mod tests {
         let ranges = |cx: &mut VisualTestContext| {
             editor.read_with(cx, |editor, _| editor.mistakes.iter().map(|mistake| mistake.range.clone()).collect::<Vec<_>>())
         };
-        assert_eq!(ranges(cx), [8..10]);
+        assert_eq!(ranges(cx), vec![8..10]);
         // Typing before it moves the underline at once, before the recheck.
         cx.simulate_input("Oh. ");
-        assert_eq!(ranges(cx), [12..14]);
+        assert_eq!(ranges(cx), vec![12..14]);
     }
 
     #[gpui::test]
@@ -3323,6 +3475,27 @@ mod tests {
         assert_eq!(press(cx, "at 10:30|", &["':'"]), "at 10:30:|");
         assert_eq!(press(cx, "hi :nope|", &["':'"]), "hi :nope:|");
         assert_eq!(press(cx, "```\n:rocket|\n```", &["':'"]), "```\n:rocket:|\n```");
+    }
+
+    #[gpui::test]
+    fn double_brackets_offer_notes_and_footnotes_jump(cx: &mut TestAppContext) {
+        let (editor, cx) = open(cx, "");
+        let entry = |name: &str, folder: &str| crate::notes::Entry {
+            path: PathBuf::from(format!("/n/{folder}/{name}.md")),
+            name: name.into(),
+            draft: false,
+            folder: folder.into(),
+        };
+        editor.update(cx, |editor, _| editor.set_notes(&[entry("Plan", ""), entry("Plan", "Old"), entry("Recipes", "")]));
+        cx.simulate_input("See [[rec");
+        cx.simulate_keystrokes("enter");
+        assert_eq!(editor.read_with(cx, |editor, _| editor.text.clone()), "See [[Recipes]]");
+        cx.simulate_input(" [[pl");
+        cx.simulate_keystrokes("down tab");
+        assert_eq!(editor.read_with(cx, |editor, _| editor.text.clone()), "See [[Recipes]] [[Old/Plan]]");
+        cx.simulate_input(" [[zzz");
+        cx.simulate_keystrokes("enter");
+        assert_eq!(editor.read_with(cx, |editor, _| editor.text.clone()), "See [[Recipes]] [[Old/Plan]] [[zzz\n");
     }
 
     #[gpui::test]

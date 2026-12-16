@@ -74,7 +74,7 @@ fn draw(src: &str, palette: [u32; 8]) -> Option<Drawn> {
     resvg::render(&tree, tiny_skia::Transform::from_scale(SCALE, SCALE), &mut pixmap.as_mut());
     let mut buffer = ImageBuffer::from_raw(pixmap.width(), pixmap.height(), pixmap.take())?;
     // gpui wants BGRA with straight alpha; tiny-skia gives premultiplied RGBA.
-    for pixel in buffer.chunks_exact_mut(4) {
+    for pixel in buffer.as_chunks_mut::<4>().0 {
         pixel.swap(0, 2);
         if let alpha @ 1.. = pixel[3] {
             for channel in &mut pixel[..3] {
@@ -270,8 +270,8 @@ fn separate(graph: &Graph, homes: &mut [Point<f32>], fixed: Option<usize>) {
                     false => point(0., over_y.copysign(apart.y)),
                 };
                 match fixed {
-                    Some(f) if f == a => homes[b] = homes[b] + push,
-                    Some(f) if f == b => homes[a] = homes[a] - push,
+                    Some(f) if f == a => homes[b] += push,
+                    Some(f) if f == b => homes[a] -= push,
                     _ => (homes[a], homes[b]) = (homes[a] - push * 0.5, homes[b] + push * 0.5),
                 }
             }
@@ -430,12 +430,12 @@ impl Shake {
             }
             for &(a, b) in &self.graph.springs {
                 let pull = ((self.offsets[b] - self.homes[b]) - (self.offsets[a] - self.homes[a])) * PULL;
-                force[a] = force[a] + pull;
-                force[b] = force[b] - pull;
+                force[a] += pull;
+                force[b] -= pull;
             }
             for (ix, f) in force.iter().enumerate().filter(|(ix, _)| Some(*ix) != held) {
-                self.velocities[ix] = self.velocities[ix] + *f * STEP;
-                self.offsets[ix] = self.offsets[ix] + self.velocities[ix] * STEP;
+                self.velocities[ix] += *f * STEP;
+                self.offsets[ix] += self.velocities[ix] * STEP;
             }
         }
         let target = self.target();
@@ -688,7 +688,7 @@ fn paint(
                 window.paint_path(path, color);
             }
             // The line stops inside the arrowhead so its end doesn't poke out of the tip.
-            points[tip] = points[tip] - dir * (head * 0.7);
+            points[tip] -= dir * (head * 0.7);
         };
         let n = points.len();
         if edge.arrows.1 {

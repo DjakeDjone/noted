@@ -2,7 +2,7 @@
 
 use crate::{
     editor::{Editor, EditorEvent},
-    palette::lowercase,
+    palette::{lowercase, opening},
     theme::{self, px},
 };
 use gpui::{prelude::*, *};
@@ -181,5 +181,6 @@ impl Render for Find {
                         .child(button("all", "All").on_click(cx.listener(|this, _, _, cx| this.replace_all(cx)))),
                 )
             }))
+            .with_animation("find", opening(), |find, t| find.top(px(12. - 6. * (1. - t))).opacity(t))
     }
 }

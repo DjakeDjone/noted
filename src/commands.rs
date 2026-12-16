@@ -1,7 +1,8 @@
 //! Every command with a shortcut. The same table binds the keys and fills the Ctrl+K menu.
 
 use crate::{
-    FindInNote, NewNote, NextNote, OpenPath, PreviousNote, Quit, ReplaceInNote, Save, SaveAs, ToggleSettings, ToggleSidebar, ZoomIn, ZoomOut,
+    DeleteNote, ExportHtml, FindInNote, GoToHeading, MoveNote, NewNote, NextNote, OpenPath, PreviousNote, Quit, RenameNote, ReplaceInNote, Save,
+    SaveAs, TodaysNote, ToggleSettings, ToggleSidebar, ZoomIn, ZoomOut,
     editor::{self, DeleteLines, DuplicateLines, Format, InsertImage, InsertLink, Kind, MoveLines, Redo, SelectAll, ToggleTask, TurnInto, Undo},
     find, palette, settings,
 };
@@ -9,12 +10,16 @@ use gpui::{Action, App, KeyBinding};
 
 pub struct Command {
     pub name: &'static str,
+    /// Empty for commands only the menu runs.
     pub keys: &'static str,
-    pub binding: KeyBinding,
+    pub action: Box<dyn Action>,
+    binding: Option<KeyBinding>,
 }
 
 fn command(name: &'static str, keys: &'static str, action: impl Action, context: Option<&str>) -> Command {
-    Command { name, keys, binding: KeyBinding::new(keys, action, context) }
+    let boxed = action.boxed_clone();
+    let binding = (!keys.is_empty()).then(|| KeyBinding::new(keys, action, context));
+    Command { name, keys, action: boxed, binding }
 }
 
 fn global(name: &'static str, keys: &'static str, action: impl Action) -> Command {
@@ -38,6 +43,12 @@ pub fn all() -> Vec<Command> {
         global("Open file", "secondary-o", OpenPath),
         global("Save", "secondary-s", Save),
         global("Save as", "secondary-shift-s", SaveAs),
+        global("Rename note", "f2", RenameNote),
+        global("Move note to another folder", "", MoveNote),
+        global("Delete note", "", DeleteNote),
+        global("Today's note", "secondary-t", TodaysNote),
+        global("Go to heading", "secondary-g", GoToHeading),
+        global("Export as HTML", "", ExportHtml),
         global("Next note", "ctrl-tab", NextNote),
         global("Previous note", "ctrl-shift-tab", PreviousNote),
         global("Toggle sidebar", "secondary-b", ToggleSidebar),
@@ -80,13 +91,16 @@ pub fn bind_keys(cx: &mut App) {
     palette::bind_keys(cx);
     find::bind_keys(cx);
     settings::bind_keys(cx);
-    cx.bind_keys(all().into_iter().map(|command| command.binding));
+    cx.bind_keys(all().into_iter().filter_map(|command| command.binding));
     // + is Shift+= on US keyboards.
     cx.bind_keys([KeyBinding::new("secondary-=", ZoomIn, None)]);
 }
 
 /// The keys of a shortcut as people write them: `secondary-shift-k` is Ctrl, Shift, K.
 pub fn labels(keys: &str) -> Vec<String> {
+    if keys.is_empty() {
+        return Vec::new();
+    }
     let (modifiers, key) = match keys.strip_suffix("--") {
         Some(modifiers) => (modifiers, "-"),
         None => keys.rsplit_once('-').unwrap_or(("", keys)),
@@ -108,7 +122,7 @@ mod tests {
 
     #[test]
     fn shortcuts_are_unique() {
-        let mut keys: Vec<_> = all().iter().map(|command| command.keys).collect();
+        let mut keys: Vec<_> = all().iter().map(|command| command.keys).filter(|keys| !keys.is_empty()).collect();
         let count = keys.len();
         keys.sort_unstable();
         keys.dedup();

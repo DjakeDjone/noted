@@ -2,6 +2,7 @@
 
 use crate::{
     caption, complete,
+    palette::opening,
     theme::{self, THEMES, px},
 };
 use gpui::{prelude::*, *};
@@ -343,7 +344,9 @@ impl Render for Settings {
                         .into_any_element(),
                     ]))
                     .child(section("WRITING"))
-                    .child(group(writing)),
+                    .child(group(writing))
+                    .with_animation("panel", opening(), |panel, t| panel.relative().top(px(-6. * (1. - t)))),
             )
+            .with_animation("settings", opening(), |settings, t| settings.opacity(t))
     }
 }

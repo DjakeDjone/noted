@@ -13,7 +13,7 @@ use harper_core::{
     spell::FstDictionary,
 };
 use nlprule::{Rules, Tokenizer};
-use pulldown_cmark::{Event, Options, Parser};
+use pulldown_cmark::{Event, Parser};
 use std::{
     collections::{HashMap, HashSet},
     fs,
@@ -135,11 +135,16 @@ pub fn check(paragraphs: &[(usize, String)]) -> Vec<Mistake> {
 
 /// The markdown with everything but its prose blanked out, so offsets in it are offsets in the markdown.
 fn plain(markdown: &str) -> String {
-    let options = Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES | Options::ENABLE_WIKILINKS;
     let mut prose = vec![false; markdown.len()];
-    for (event, range) in Parser::new_ext(markdown, options).into_offset_iter() {
+    for (event, range) in Parser::new_ext(markdown, crate::markdown::OPTIONS).into_offset_iter() {
         if let Event::Text(_) = event {
             prose[range].fill(true);
+        }
+    }
+    // Tags are names, not words.
+    for (ix, _) in markdown.match_indices('#') {
+        if let Some(end) = crate::markdown::tag_end(markdown, ix) {
+            prose[ix..end].fill(false);
         }
     }
     let mut bytes = markdown.as_bytes().to_vec();
