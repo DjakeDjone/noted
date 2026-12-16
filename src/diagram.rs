@@ -300,7 +300,8 @@ fn distance(v: Point<f32>) -> f32 {
 /// Pull towards a box's own place, pull between connected boxes, and friction.
 const HOME: f32 = 80.;
 const PULL: f32 = 40.;
-const FRICTION: f32 = 7.;
+// Near critical damping: one soft overshoot instead of a wobble.
+const FRICTION: f32 = 14.;
 const STEP: f32 = 1. / 240.;
 
 /// Springs that pull the boxes connected to a dragged box along, and then back where they belong.
@@ -314,6 +315,8 @@ pub struct Shake {
     /// Where the boxes rested when the held one was picked up; they step aside from it and back.
     before: Vec<Point<f32>>,
     last: Option<Instant>,
+    /// The frame as drawn: it glides to where the boxes now rest, so dropping one doesn't jerk the diagram.
+    shown: Option<Bounds<f32>>,
     geometry: Option<Rc<Geometry>>,
 }
 
@@ -329,7 +332,7 @@ impl Shake {
         let mut homes = graph.homes.clone();
         separate(&graph, &mut homes, None);
         let (offsets, before) = (homes.clone(), homes.clone());
-        Shake { offsets, homes, before, graph, velocities: vec![point(0., 0.); n], held: None, last: None, geometry: None }
+        Shake { offsets, homes, before, graph, velocities: vec![point(0., 0.); n], held: None, last: None, shown: None, geometry: None }
     }
 
     /// A shake of a changed graph that keeps this one's motion if it has the same boxes.
@@ -339,17 +342,27 @@ impl Shake {
             for ix in 0..self.offsets.len() {
                 new.offsets[ix] = new.homes[ix] + (self.offsets[ix] - self.homes[ix]);
             }
-            (new.velocities, new.last) = (self.velocities, self.last);
+            (new.velocities, new.last, new.shown) = (self.velocities, self.last, self.shown);
+            if new.shown.is_some() {
+                new.last.get_or_insert_with(Instant::now);
+            }
         }
         new
     }
 
-    /// The area the diagram takes: around its boxes and groups, wherever they were moved.
+    /// The area the diagram is drawn in.
     pub fn frame(&self) -> Bounds<f32> {
+        self.shown.unwrap_or_else(|| self.target())
+    }
+
+    /// The area the diagram takes: around its boxes and groups, wherever they were moved.
+    fn target(&self) -> Bounds<f32> {
         let graph = &self.graph;
+        // Held still while dragging, so the diagram doesn't re-center or rescale under the cursor.
+        let homes = if self.held.is_some() { &self.before } else { &self.homes };
         let (mut lo, mut hi) = (point(f32::MAX, f32::MAX), point(f32::MIN, f32::MIN));
-        let boxes = graph.nodes.iter().zip(&self.homes).map(|(node, home)| Bounds::new(node.origin + *home, node.size));
-        for b in boxes.chain(graph.groups.iter().map(|group| group_bounds(group, graph, &self.homes))) {
+        let boxes = graph.nodes.iter().zip(homes).map(|(node, home)| Bounds::new(node.origin + *home, node.size));
+        for b in boxes.chain(graph.groups.iter().map(|group| group_bounds(group, graph, homes))) {
             let (start, end) = (b.origin - point(8., 8.), b.origin + point(b.size.width + 8., b.size.height + 8.));
             (lo.x, lo.y, hi.x, hi.y) = (lo.x.min(start.x), lo.y.min(start.y), hi.x.max(end.x), hi.y.max(end.y));
         }
@@ -425,7 +438,14 @@ impl Shake {
                 self.offsets[ix] = self.offsets[ix] + self.velocities[ix] * STEP;
             }
         }
+        let target = self.target();
+        let shown = self.shown.get_or_insert(target);
+        let k = 1. - (-(steps as f32 * STEP) * 12.).exp();
+        let glide = |from: f32, to: f32| if (to - from).abs() < 0.5 { to } else { from + (to - from) * k };
+        shown.origin = point(glide(shown.origin.x, target.origin.x), glide(shown.origin.y, target.origin.y));
+        shown.size = size(glide(shown.size.width, target.size.width), glide(shown.size.height, target.size.height));
         let resting = held.is_none()
+            && *shown == target
             && (0..self.offsets.len()).all(|ix| distance(self.offsets[ix] - self.homes[ix]) < 0.1 && distance(self.velocities[ix]) < 1.);
         if resting {
             self.offsets.clone_from(&self.homes);
@@ -788,7 +808,9 @@ mod tests {
         shake.last = Some(Instant::now() - Duration::from_millis(50));
         shake.step();
         assert!(shake.offset(1).y > 0., "a neighbour follows");
+        let frame = shake.frame();
         shake.release();
+        assert_eq!(shake.frame(), frame, "letting go doesn't jump the diagram");
         for _ in 0..1000 {
             shake.last = Some(Instant::now() - Duration::from_millis(16));
             if !shake.step() {
@@ -796,7 +818,7 @@ mod tests {
             }
         }
         assert!(!shake.step() && shake.offset(0) == point(30., 120.) && shake.offset(1) == point(0., 0.));
-        assert_eq!(shake.layout(), "%% layout: A 30 120");
+        assert_eq!((shake.layout().as_str(), shake.frame()), ("%% layout: A 30 120", shake.target()));
         // Saved in the source, the box is drawn there again, and the line still parses.
         let src = "graph LR\n  A --> B --> C\n  %% layout: A 30 120, Zed 1 2";
         let Some(Drawn::Graph(graph)) = draw(src, DARK) else { panic!() };
