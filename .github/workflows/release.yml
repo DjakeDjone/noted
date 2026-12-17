@@ -1,9 +1,18 @@
 # Builds Noted for Linux when a version tag (v0.1.0, …) is pushed, and attaches it to that tag's GitHub release.
+# Pushes to main only build: a cache saved there is the only one every tag can restore (tags can't share theirs).
 name: Release
 
 on:
   push:
     tags: ["v*"]
+    branches: [main]
+    # Not checked for tags.
+    paths-ignore: ["**.md", "autocomplete/**"]
+
+# A newer push to main replaces a build still running for it; a release always finishes.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
 permissions:
   contents: write
@@ -23,14 +32,19 @@ jobs:
             libwayland-dev libfontconfig-dev libfreetype-dev libvulkan-dev
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          # Only main saves, so tags don't fill the 10 GB cache limit with copies only they can use.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo build --release --locked
       - name: Package
+        if: github.ref_type == 'tag'
         run: |
           mkdir -p dist/assets
           cp target/release/noted LICENSE NOTICE.md dist/
           cp -r assets/icons dist/assets/
           tar -czf noted-x86_64-linux.tar.gz -C dist .
       - name: Publish
+        if: github.ref_type == 'tag'
         env:
           GH_TOKEN: ${{ github.token }}
         # A re-run replaces the file in the release it made before.
