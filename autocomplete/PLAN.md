@@ -305,7 +305,7 @@ embeddings, and `rows/*/tokenizer/` holds the extended tokenizer.
 241 files, of which 212 pass (24 are under 200 characters, 5 have no detectable language): 0.99M characters, 82 % German,
 mostly school and dev notes. For this source only, code-heavy notes are kept (no letter-share filter) and one
 function word is enough to detect the language. Values after `key`/`token`/`secret`/`password` that look like tokens are
-replaced with `<redacted>` in every source (two AWS session tokens in the notes).
+replaced with `<redacted>` in every source (in the notes it caught two AWS access key IDs, which are not secret on their own).
 
 **20 % are held out** (44 notes, ~88 eval cases): the most honest metric, since it is the user's own writing. The other
 80 % go into training at 2 % of the mix, 8 passes with fresh cuts each. Eight passes over a small set can be memorized;
@@ -602,7 +602,7 @@ judging to agy.
 
 - **Engine:** the `llama-cpp-2` crate, version 0.1.161 (builds llama.cpp, needs cmake). The Cactus library in
   `build.rs` only exposes captioning. *Measured:* Cactus (static, libc++) and llama-cpp-2 (libstdc++) link into one
-  release binary with Noted's link flags and run side by side. The test program is in `autocomplete/linktest/`.
+  release binary with Noted's link flags and run side by side. The test program was in `autocomplete/linktest/` (removed after the test).
 - **Model file:** `src/complete.rs` modeled on `src/caption.rs` (pinned revision, known size, download progress, a
   settings toggle that downloads on first enable).
 - **Cache path (prefix-only):** keep the state for the note up to the last word boundary before the caret. Per keystroke, copy

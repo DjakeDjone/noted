@@ -1,5 +1,4 @@
 /target
 .env
-/autocomplete/linktest/target
 __pycache__/
 /autocomplete/data/out

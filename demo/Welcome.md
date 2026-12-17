@@ -1,4 +1,4 @@
-# Welcome to Vellum
+# Welcome to Noted
 
 A small editor where **markdown renders as you type**. Put the caret inside *any* styled text and its syntax appears; move away and it's gone. Your files stay plain `.md` on disk.
 
@@ -23,7 +23,7 @@ A small editor where **markdown renders as you type**. Put the caret inside *any
 
 ```rust
 fn main() {
-    println!("Hello from Vellum");
+    println!("Hello from Noted");
 }
 ```
 
