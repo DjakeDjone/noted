@@ -41,7 +41,7 @@ actions!(
     noted,
     [
         Quit, Save, SaveAs, NewNote, OpenPath, NextNote, PreviousNote, ToggleSidebar, TogglePalette, ToggleSettings, FindInNote, ReplaceInNote,
-        ZoomIn, ZoomOut, RenameNote, MoveNote, DeleteNote, TodaysNote, GoToHeading, ExportHtml
+        ZoomIn, ZoomOut, RenameNote, MoveNote, DeleteNote, TodaysNote, GoToHeading, ExportHtml, AddFolder, RemoveFolder
     ]
 );
 
@@ -61,14 +61,16 @@ fn persist(mut note: Note, text: &str, draft: bool) -> Saved {
 struct Workspace {
     editor: Entity<Editor>,
     note: Note,
-    /// The folder shown in the sidebar, with its subfolders.
+    /// The folders in the sidebar, each with its subfolders, wherever they are on disk.
+    folders: Vec<PathBuf>,
+    /// The one new notes go to: the open note's, or the one used last.
     folder: PathBuf,
     /// Where notes live that the user hasn't saved anywhere.
     drafts: PathBuf,
-    /// Drafts, then the notes in `folder`.
+    /// Drafts, then the notes in each of `folders`.
     entries: Vec<Entry>,
-    /// Subfolders folded away in the sidebar.
-    collapsed: HashSet<String>,
+    /// Folders folded away in the sidebar.
+    collapsed: HashSet<PathBuf>,
     /// Notes opened lately, the latest first.
     recent: Vec<PathBuf>,
     /// The notes that link to this one.
@@ -87,15 +89,19 @@ struct Workspace {
 }
 
 impl Workspace {
-    /// Opens `path`, or the latest draft.
+    /// Opens `path`, or the note opened last, or the latest draft. `folder` joins the sidebar.
     fn new(
-        folder: PathBuf,
+        folder: Option<PathBuf>,
         path: Option<PathBuf>,
         drafts: PathBuf,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let (recent, folders) = (notes::recent(&drafts), notes::folders(&drafts));
+        // Not one from a folder taken out of the sidebar, which opening would add back.
+        let listed = |path: &&PathBuf| path.starts_with(&drafts) || folders.iter().any(|folder| path.starts_with(folder));
         let path = path
+            .or_else(|| recent.first().filter(|path| path.is_file() && listed(path)).cloned())
             .or_else(|| notes::list(&drafts).pop().map(|draft| draft.path))
             .unwrap_or_else(|| notes::new_draft(&drafts));
         let editor = cx.new(|cx| Editor::new(SIDEBAR, cx));
@@ -113,11 +119,11 @@ impl Workspace {
             this.update(cx, |this, cx| this.may_close(cx)).unwrap_or(true)
         });
         window.focus(&editor.focus_handle(cx));
-        let recent = notes::recent(&drafts);
         let mut this = Self {
             editor,
             note: Note::new(path.clone()),
-            folder,
+            folder: first_or_home(&folders),
+            folders,
             drafts,
             entries: Vec::new(),
             collapsed: HashSet::new(),
@@ -133,6 +139,12 @@ impl Workspace {
             listing: None,
             close_anyway: false,
         };
+        if let Some(folder) = folder
+            && !this.folders.iter().any(|shown| folder.starts_with(shown))
+        {
+            this.show_folder(folder.clone());
+            this.folder = folder;
+        }
         this.open(path, window, cx);
         this
     }
@@ -167,12 +179,65 @@ impl Workspace {
         self.note.folder() == self.drafts
     }
 
-    /// A note outside the folder shown makes its own folder the one shown.
+    /// Makes the sidebar folder that holds the note the one new notes go to. A note from
+    /// elsewhere adds its own folder to the sidebar.
     fn enter_folder(&mut self) {
-        if !self.is_draft() && !self.note.path.starts_with(&self.folder) {
-            self.folder = self.note.folder();
-            self.entries.clear();
+        if self.is_draft() {
+            return;
         }
+        // The innermost, should one sidebar folder be inside another.
+        let holding = self.folders.iter().filter(|folder| self.note.path.starts_with(folder)).max_by_key(|folder| folder.as_os_str().len());
+        self.folder = match holding.cloned() {
+            Some(folder) => folder,
+            None => {
+                let folder = self.note.folder();
+                self.show_folder(folder.clone());
+                folder
+            }
+        };
+    }
+
+    /// Adds a folder to the sidebar, for this and later sessions.
+    fn show_folder(&mut self, folder: PathBuf) {
+        if self.folders.contains(&folder) {
+            return;
+        }
+        self.folders.push(folder);
+        if let Err(error) = notes::save_folders(&self.drafts, &self.folders) {
+            self.fail(format!("Can't remember the folder for next time: {error}"));
+        }
+    }
+
+    fn add_folder(&mut self, _: &AddFolder, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_palette(window, cx);
+        let answer = cx.prompt_for_paths(PathPromptOptions { files: false, directories: true, multiple: false, prompt: None });
+        self.when_picked(answer, window, cx, |this, picked: Vec<PathBuf>, _, cx| {
+            if let Some(folder) = picked.into_iter().next() {
+                this.show_folder(folder.clone());
+                this.folder = folder;
+                this.list_notes(cx);
+            }
+        });
+    }
+
+    /// Takes the folder new notes go to out of the sidebar.
+    fn remove_folder(&mut self, _: &RemoveFolder, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_palette(window, cx);
+        let folder = self.folder.clone();
+        self.hide_folder(&folder, cx);
+    }
+
+    /// Takes a folder out of the sidebar. Its files stay where they are.
+    fn hide_folder(&mut self, folder: &Path, cx: &mut Context<Self>) {
+        self.folders.retain(|shown| shown != folder);
+        if let Err(error) = notes::save_folders(&self.drafts, &self.folders) {
+            self.fail(format!("Can't remember that for next time: {error}"));
+        }
+        if self.folder == folder {
+            self.folder = first_or_home(&self.folders);
+        }
+        self.list_notes(cx);
+        cx.notify();
     }
 
     /// Where the note's links and images start from. Drafts have the folder shown.
@@ -193,13 +258,13 @@ impl Workspace {
     }
 
     fn list_notes(&mut self, cx: &mut Context<Self>) {
-        let (drafts, folder) = (self.drafts.clone(), self.folder.clone());
+        let (drafts, folders) = (self.drafts.clone(), self.folders.clone());
         let note = (!self.is_draft()).then(|| self.note.path.clone());
         // Replacing the task cancels delivery of obsolete directory listings.
         self.listing = Some(cx.spawn(async move |this, cx| {
             let (entries, backlinks) = cx.background_spawn(async move {
                 let mut entries = notes::drafts(&drafts);
-                entries.extend(notes::tree(&folder));
+                entries.extend(folders.iter().flat_map(|folder| notes::tree(folder)));
                 let backlinks = note.map_or_else(Vec::new, |note| notes::backlinks(&entries, &note));
                 (entries, backlinks)
             }).await;
@@ -228,7 +293,7 @@ impl Workspace {
     fn include_draft(&mut self, cx: &App) {
         if self.is_draft() && !self.entries.iter().any(|entry| entry.path == self.note.path) {
             // Nothing has been written yet, so there is no file.
-            let entry = Entry { path: self.note.path.clone(), name: self.title(cx), draft: true, folder: String::new() };
+            let entry = Entry { path: self.note.path.clone(), name: self.title(cx), draft: true, folder: String::new(), root: PathBuf::new() };
             self.entries.insert(0, entry);
         }
     }
@@ -378,12 +443,12 @@ impl Workspace {
     }
 
     /// Waits for a save dialog, then hands on the path picked, if any.
-    fn when_picked(
+    fn when_picked<T: 'static>(
         &self,
-        answer: futures::channel::oneshot::Receiver<Result<Option<PathBuf>>>,
+        answer: futures::channel::oneshot::Receiver<Result<Option<T>>>,
         window: &mut Window,
         cx: &mut Context<Self>,
-        then: impl FnOnce(&mut Self, PathBuf, &mut Window, &mut Context<Self>) + 'static,
+        then: impl FnOnce(&mut Self, T, &mut Window, &mut Context<Self>) + 'static,
     ) {
         cx.spawn_in(window, async move |this, cx| {
             let Ok(answer) = answer.await else { return };
@@ -561,6 +626,10 @@ impl Workspace {
     }
 
     fn todays_note(&mut self, _: &TodaysNote, window: &mut Window, cx: &mut Context<Self>) {
+        if self.folders.is_empty() {
+            self.fail("Today's notes need a folder: add one from the menu (Ctrl+K)".into());
+            return cx.notify();
+        }
         self.open(notes::daily(&self.folder), window, cx);
     }
 
@@ -585,22 +654,11 @@ impl Workspace {
             multiple: false,
             prompt: None,
         });
-        cx.spawn_in(window, async move |this, cx| {
-            let Ok(answer) = answer.await else { return };
-            this.update_in(cx, |this, window, cx| match answer {
-                Ok(paths) => {
-                    if let Some(path) = paths.into_iter().flatten().next() {
-                        this.open(path, window, cx);
-                    }
-                }
-                Err(error) => {
-                    this.fail(format!("Can't show the file dialog: {error}"));
-                    cx.notify();
-                }
-            })
-            .ok();
-        })
-        .detach();
+        self.when_picked(answer, window, cx, |this, picked: Vec<PathBuf>, window, cx| {
+            if let Some(path) = picked.into_iter().next() {
+                this.open(path, window, cx);
+            }
+        });
     }
 
     /// Opens the note `by` places further in the sidebar, wrapping around.
@@ -761,7 +819,8 @@ impl Workspace {
             })
     }
 
-    /// The sidebar's rows: drafts, then notes with a row for each subfolder that isn't folded away.
+    /// The sidebar's rows: drafts, then each sidebar folder with its notes, and a row for each
+    /// subfolder that isn't folded away.
     fn sidebar_rows(&self) -> Vec<Row> {
         let drafts = self.entries.partition_point(|entry| entry.draft);
         let notes = self.entries.len() - drafts;
@@ -770,36 +829,53 @@ impl Workspace {
             rows.push(Row::Heading("DRAFTS", drafts));
             rows.extend((0..drafts).map(|ix| Row::Entry { ix, depth: 0 }));
         }
-        if notes > 0 {
-            rows.push(Row::Heading("NOTES", notes));
-        }
-        let mut shown: Vec<&str> = Vec::new();
-        for ix in drafts..self.entries.len() {
-            let parts: Vec<&str> = self.entries[ix].folder.split('/').filter(|part| !part.is_empty()).collect();
-            let folded = |depth: usize| (1..=depth).any(|n| self.collapsed.contains(&parts[..n].join("/")));
-            let same = shown.iter().zip(&parts).take_while(|(a, b)| a == b).count();
-            for depth in same..parts.len() {
-                if !folded(depth) {
-                    rows.push(Row::Folder { path: parts[..=depth].join("/"), depth });
+        rows.push(Row::Heading("NOTES", notes));
+        for root in &self.folders {
+            rows.push(Row::Folder { path: root.clone(), depth: 0 });
+            if self.collapsed.contains(root) {
+                continue;
+            }
+            let mut shown: Vec<&str> = Vec::new();
+            for ix in (drafts..self.entries.len()).filter(|&ix| self.entries[ix].root == *root) {
+                let parts: Vec<&str> = self.entries[ix].folder.split('/').filter(|part| !part.is_empty()).collect();
+                let folded = |depth: usize| (1..=depth).any(|n| self.collapsed.contains(&root.join(parts[..n].join("/"))));
+                let same = shown.iter().zip(&parts).take_while(|(a, b)| a == b).count();
+                for depth in same..parts.len() {
+                    if !folded(depth) {
+                        rows.push(Row::Folder { path: root.join(parts[..=depth].join("/")), depth: depth + 1 });
+                    }
                 }
+                if !folded(parts.len()) {
+                    rows.push(Row::Entry { ix, depth: parts.len() + 1 });
+                }
+                shown = parts;
             }
-            if !folded(parts.len()) {
-                rows.push(Row::Entry { ix, depth: parts.len() });
-            }
-            shown = parts;
         }
         rows
     }
 
-    fn render_folder(&self, path: &str, depth: usize, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn render_folder(&self, path: &Path, depth: usize, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let folded = self.collapsed.contains(path);
-        let name = path.rsplit('/').next().unwrap_or(path).to_string();
-        let path = path.to_string();
+        let name = path.file_name().map_or_else(|| path.display().to_string(), |name| name.to_string_lossy().into_owned());
+        let path = path.to_path_buf();
         div().h(px(36.)).w_full().child(
-            tree_row(SharedString::from(format!("folder-{path}")), depth)
+            tree_row(SharedString::from(format!("folder-{}", path.display())), depth)
+                .when(depth == 0, |row| row.font_weight(FontWeight::MEDIUM))
                 .hover(|style| style.bg(theme::hover()).text_color(theme::text()))
                 .child(icon(if folded { "folder" } else { "folder-open" }, 16.).text_color(theme::muted()))
                 .child(div().flex_1().min_w_0().truncate().child(name))
+                .when(depth == 0, |row| {
+                    let path = path.clone();
+                    row.group("folder-row").child(
+                        row_button("remove-folder", "close")
+                            .invisible()
+                            .group_hover("folder-row", |style| style.visible())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.hide_folder(&path, cx);
+                            })),
+                    )
+                })
                 .on_click(cx.listener(move |this, _, _, cx| {
                     if !this.collapsed.remove(&path) {
                         this.collapsed.insert(path.clone());
@@ -855,7 +931,14 @@ impl Workspace {
         let rows = cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
             range
                 .map(|row| match &rows[row] {
-                    Row::Heading(name, count) => render_heading(name, *count).into_any_element(),
+                    Row::Heading(name, count) => render_heading(name, *count)
+                        .when(*name == "NOTES", |heading| {
+                            heading.child(
+                                row_button("add-folder", "plus")
+                                    .on_click(cx.listener(|this, _, window, cx| this.add_folder(&AddFolder, window, cx))),
+                            )
+                        })
+                        .into_any_element(),
                     Row::Folder { path, depth } => this.render_folder(path, *depth, cx).into_any_element(),
                     Row::Entry { ix, depth } => this.render_entry(*ix, *depth, cx).into_any_element(),
                 })
@@ -948,7 +1031,8 @@ impl Workspace {
 
 enum Row {
     Heading(&'static str, usize),
-    Folder { path: String, depth: usize },
+    /// A sidebar folder at depth 0, or one of its subfolders.
+    Folder { path: PathBuf, depth: usize },
     /// A note, by its index in the entries.
     Entry { ix: usize, depth: usize },
 }
@@ -989,7 +1073,7 @@ fn action_row(name: &'static str, label: &'static str, keys: &'static str) -> St
         })
 }
 
-fn render_heading(name: &'static str, count: usize) -> impl IntoElement {
+fn render_heading(name: &'static str, count: usize) -> Div {
     div()
         .w_full()
         .h(px(36.))
@@ -997,11 +1081,23 @@ fn render_heading(name: &'static str, count: usize) -> impl IntoElement {
         .pb(px(6.))
         .flex()
         .items_end()
-        .justify_between()
+        .gap(px(6.))
         .text_size(px(11.))
         .text_color(theme::muted())
-        .child(div().font_weight(FontWeight::SEMIBOLD).child(name))
+        .child(div().flex_1().font_weight(FontWeight::SEMIBOLD).child(name))
         .child(count.to_string())
+}
+
+/// A small icon button at the end of a sidebar row.
+fn row_button(id: &'static str, name: &'static str) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex_none()
+        .p(px(3.))
+        .rounded(px(5.))
+        .cursor_pointer()
+        .hover(|style| style.bg(theme::hover()))
+        .child(icon(name, 14.).text_color(theme::muted()))
 }
 
 impl Render for Workspace {
@@ -1021,6 +1117,8 @@ impl Render for Workspace {
             }))
             .on_action(cx.listener(Self::new_note))
             .on_action(cx.listener(Self::open_path))
+            .on_action(cx.listener(Self::add_folder))
+            .on_action(cx.listener(Self::remove_folder))
             .on_action(cx.listener(|this, _: &NextNote, window, cx| this.step(1, window, cx)))
             .on_action(cx.listener(|this, _: &PreviousNote, window, cx| this.step(-1, window, cx)))
             .on_action(cx.listener(Self::toggle_sidebar))
@@ -1081,14 +1179,22 @@ impl Render for Workspace {
     }
 }
 
+/// Where new notes go when no note says otherwise.
+fn first_or_home(folders: &[PathBuf]) -> PathBuf {
+    folders.first().cloned().unwrap_or_else(|| env::home_dir().unwrap_or_default())
+}
+
 fn main() {
-    let argument = env::args_os().nth(1).map_or_else(|| PathBuf::from("."), PathBuf::from);
-    let (folder, path) = match notes::initial(&argument) {
-        Ok(initial) => initial,
-        Err(error) => {
-            eprintln!("noted: {}: {error}", argument.display());
+    let drafts = notes::drafts_folder();
+    // Until a folder is in the sidebar, the current one is, as before folders were remembered.
+    let argument = env::args_os().nth(1).map(PathBuf::from).or_else(|| notes::folders(&drafts).is_empty().then(|| ".".into()));
+    let (folder, path) = match argument.as_deref().map(notes::initial) {
+        Some(Ok((folder, path))) => (Some(folder), path),
+        Some(Err(error)) => {
+            eprintln!("noted: {}: {error}", argument.unwrap_or_default().display());
             std::process::exit(1);
         }
+        None => (None, None),
     };
     fonts::application().with_assets(icons::Icons).run(move |cx| {
         fonts::install(cx);
@@ -1111,7 +1217,6 @@ fn main() {
             titlebar: Some(TitlebarOptions { title: Some("Noted".into()), ..Default::default() }),
             ..Default::default()
         };
-        let drafts = notes::drafts_folder();
         let window = cx.open_window(options, |window, cx| {
             cx.new(|cx| Workspace::new(folder, path, drafts, window, cx))
         });
@@ -1147,7 +1252,7 @@ mod tests {
         }
         let (workspace, cx) = cx.add_window_view(|window, cx| {
             commands::bind_keys(cx);
-            Workspace::new(folder.clone(), Some(folder.join("Apples.md")), folder.join("drafts"), window, cx)
+            Workspace::new(Some(folder.clone()), Some(folder.join("Apples.md")), folder.join("drafts"), window, cx)
         });
         cx.run_until_parked();
         let state = |cx: &mut gpui::VisualTestContext| {
@@ -1197,7 +1302,7 @@ mod tests {
         let count = |path: &Path| fs::read_dir(path).unwrap().count();
         {
             let (_, cx) = cx.add_window_view(|window, cx| {
-                Workspace::new(folder.clone(), None, drafts.clone(), window, cx)
+                Workspace::new(Some(folder.clone()), None, drafts.clone(), window, cx)
             });
             cx.run_until_parked();
             cx.simulate_input("# One: a");
@@ -1208,7 +1313,7 @@ mod tests {
         }
         // A new window, as after a restart.
         let (workspace, cx) = cx.add_window_view(|window, cx| {
-            Workspace::new(folder.clone(), None, drafts.clone(), window, cx)
+            Workspace::new(Some(folder.clone()), None, drafts.clone(), window, cx)
         });
         cx.run_until_parked();
         let names = |cx: &mut gpui::VisualTestContext| {
@@ -1260,7 +1365,7 @@ mod tests {
         let path = folder.join("note.md");
         fs::write(&path, "").unwrap();
         let (workspace, cx) = cx.add_window_view(|window, cx| {
-            Workspace::new(folder.clone(), Some(path.clone()), folder.join("drafts"), window, cx)
+            Workspace::new(Some(folder.clone()), Some(path.clone()), folder.join("drafts"), window, cx)
         });
         cx.run_until_parked();
         cx.simulate_input("edited");
@@ -1284,7 +1389,7 @@ mod tests {
         fs::write(&a, "").unwrap();
         fs::write(&b, "other").unwrap();
         let (workspace, cx) = cx.add_window_view(|window, cx| {
-            Workspace::new(folder.clone(), Some(a.clone()), folder.join("drafts"), window, cx)
+            Workspace::new(Some(folder.clone()), Some(a.clone()), folder.join("drafts"), window, cx)
         });
         cx.run_until_parked();
         cx.simulate_input("one");
@@ -1315,7 +1420,7 @@ mod tests {
         fs::write(folder.join("Work/Ref.md"), "See [[plan|the plan]]").unwrap();
         let (workspace, cx) = cx.add_window_view(|window, cx| {
             commands::bind_keys(cx);
-            Workspace::new(folder.clone(), Some(folder.join("Plan.md")), folder.join("drafts"), window, cx)
+            Workspace::new(Some(folder.clone()), Some(folder.join("Plan.md")), folder.join("drafts"), window, cx)
         });
         cx.run_until_parked();
         let state = |cx: &mut gpui::VisualTestContext| {
@@ -1326,7 +1431,7 @@ mod tests {
                     .iter()
                     .map(|row| match row {
                         super::Row::Heading(name, _) => name.to_string(),
-                        super::Row::Folder { path, .. } => format!("{path}/"),
+                        super::Row::Folder { path, .. } => format!("{}/", path.file_name().unwrap().to_string_lossy()),
                         super::Row::Entry { ix, .. } => this.entries[*ix].name.clone(),
                     })
                     .collect();
@@ -1335,12 +1440,13 @@ mod tests {
         };
         let (name, links, rows) = state(cx);
         assert_eq!((name.as_str(), links), ("Plan", vec!["Other".to_string(), "Ref".into()]));
-        assert_eq!(rows, ["NOTES", "Other", "Plan", "Work/", "Ref"]);
+        let root = format!("{}/", folder.file_name().unwrap().to_string_lossy());
+        assert_eq!(rows, ["NOTES", &root, "Other", "Plan", "Work/", "Ref"]);
         workspace.update(cx, |this, cx| {
-            this.collapsed.insert("Work".into());
+            this.collapsed.insert(folder.join("Work"));
             cx.notify();
         });
-        assert_eq!(state(cx).2, ["NOTES", "Other", "Plan", "Work/"]);
+        assert_eq!(state(cx).2, ["NOTES", &root, "Other", "Plan", "Work/"]);
 
         // F2 asks for the new name, starting from the old one.
         cx.simulate_keystrokes("f2 secondary-a");
@@ -1386,12 +1492,57 @@ mod tests {
     }
 
     #[gpui::test]
+    fn folders_anywhere_share_the_sidebar_across_restarts(cx: &mut TestAppContext) {
+        let root = temp("folders");
+        let (a, b, drafts) = (root.join("x/Alpha"), root.join("y/z/Beta"), root.join("data/drafts"));
+        for path in [a.join("One.md"), b.join("Sub/Two.md"), root.join("y/Loose.md")] {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, "text").unwrap();
+        }
+        let rows = |workspace: &gpui::Entity<Workspace>, cx: &mut gpui::VisualTestContext| {
+            workspace.read_with(cx, |this, _| {
+                this.sidebar_rows()
+                    .iter()
+                    .map(|row| match row {
+                        super::Row::Heading(name, _) => name.to_string(),
+                        super::Row::Folder { path, depth } => format!("{depth}{}/", path.file_name().unwrap().to_string_lossy()),
+                        super::Row::Entry { ix, depth } => format!("{depth}{}", this.entries[*ix].name),
+                    })
+                    .collect::<Vec<_>>()
+            })
+        };
+        {
+            let (workspace, cx) = cx.add_window_view(|window, cx| Workspace::new(Some(a.clone()), None, drafts.clone(), window, cx));
+            workspace.update_in(cx, |this, window, cx| {
+                this.show_folder(b.clone());
+                // A note inside a sidebar folder adds none; one from elsewhere adds its own.
+                this.open(b.join("Sub/Two.md"), window, cx);
+                assert_eq!(this.folder, b);
+                this.open(root.join("y/Loose.md"), window, cx);
+            });
+            cx.run_until_parked();
+            assert_eq!(rows(&workspace, cx), ["NOTES", "0Alpha/", "1One", "0Beta/", "1Sub/", "2Two", "0y/", "1Loose", "1z/", "2Beta/", "3Sub/", "4Two"]);
+            workspace.update_in(cx, |this, window, cx| {
+                this.collapsed.insert(a.clone());
+                this.remove_folder(&super::RemoveFolder, window, cx);
+            });
+            cx.run_until_parked();
+            assert_eq!(rows(&workspace, cx), ["NOTES", "0Alpha/", "0Beta/", "1Sub/", "2Two"]);
+        }
+        // After a restart without a folder, the sidebar is the same and the removed one stays away.
+        let (workspace, cx) = cx.add_window_view(|window, cx| Workspace::new(None, None, drafts.clone(), window, cx));
+        cx.run_until_parked();
+        assert_eq!(rows(&workspace, cx), ["DRAFTS", "0Untitled", "NOTES", "0Alpha/", "1One", "0Beta/", "1Sub/", "2Two"]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui::test]
     fn finds_and_replaces_in_the_note(cx: &mut TestAppContext) {
         let folder = temp("find");
         fs::write(folder.join("Pear.md"), "Pear pear\npEAR").unwrap();
         let (workspace, cx) = cx.add_window_view(|window, cx| {
             commands::bind_keys(cx);
-            Workspace::new(folder.clone(), Some(folder.join("Pear.md")), folder.join("drafts"), window, cx)
+            Workspace::new(Some(folder.clone()), Some(folder.join("Pear.md")), folder.join("drafts"), window, cx)
         });
         cx.run_until_parked();
         let state = |cx: &mut gpui::VisualTestContext| {

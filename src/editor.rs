@@ -3485,6 +3485,7 @@ mod tests {
             name: name.into(),
             draft: false,
             folder: folder.into(),
+            root: PathBuf::new(),
         };
         editor.update(cx, |editor, _| editor.set_notes(&[entry("Plan", ""), entry("Plan", "Old"), entry("Recipes", "")]));
         cx.simulate_input("See [[rec");

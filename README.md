@@ -16,7 +16,7 @@ This installs the newest release to `~/.local/bin/noted`, with a launcher entry.
 
 ```sh
 cargo run --release -- demo/Welcome.md   # a note, which may not exist yet
-cargo run --release -- ~/notes           # a folder: opens its first note, lists the rest
+cargo run --release -- ~/notes           # a folder: adds it to the sidebar, which remembers it
 ```
 
 

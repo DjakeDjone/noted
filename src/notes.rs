@@ -13,8 +13,10 @@ pub struct Entry {
     pub path: PathBuf,
     pub name: String,
     pub draft: bool,
-    /// The subfolder it's in, relative to the folder shown, as in `Projects/2024`. Empty at the top.
+    /// The subfolder it's in, relative to `root`, as in `Projects/2024`. Empty at the top.
     pub folder: String,
+    /// The sidebar folder it's listed under. Empty for drafts.
+    pub root: PathBuf,
 }
 
 #[derive(Clone)]
@@ -137,7 +139,7 @@ pub fn list(folder: &Path) -> Vec<Entry> {
         .flatten()
         .map(|entry| entry.path())
         .filter(|path| is_markdown(path) && !name(path).starts_with('.') && path.is_file())
-        .map(|path| Entry { name: name(&path), path, draft: false, folder: String::new() })
+        .map(|path| Entry { name: name(&path), path, draft: false, folder: String::new(), root: PathBuf::new() })
         .collect();
     entries.sort_by_cached_key(|entry| entry.name.to_lowercase());
     entries
@@ -178,6 +180,9 @@ pub fn tree(root: &Path) -> Vec<Entry> {
         let folders: Vec<String> = entry.folder.to_lowercase().split('/').map(String::from).collect();
         (folders, entry.name.to_lowercase())
     });
+    for entry in &mut entries {
+        entry.root = root.to_path_buf();
+    }
     entries
 }
 
@@ -374,6 +379,17 @@ pub fn opened(recent: &mut Vec<PathBuf>, path: &Path, drafts: &Path) {
     let file = recent_file(drafts);
     // Losing the list only loses the ordering in the menu.
     fs::create_dir_all(file.parent().unwrap_or(&file)).and_then(|()| fs::write(file, text)).ok();
+}
+
+/// The folders shown in the sidebar, in the order they were added. Kept beside the drafts folder.
+pub fn folders(drafts: &Path) -> Vec<PathBuf> {
+    fs::read_to_string(drafts.with_file_name("folders")).unwrap_or_default().lines().map(PathBuf::from).collect()
+}
+
+pub fn save_folders(drafts: &Path, folders: &[PathBuf]) -> io::Result<()> {
+    let file = drafts.with_file_name("folders");
+    fs::create_dir_all(file.parent().unwrap_or(&file))?;
+    fs::write(file, folders.iter().map(|path| format!("{}\n", path.display())).collect::<String>())
 }
 
 /// Drafts, newest first. Their file names are creation times, so they go by their first line.

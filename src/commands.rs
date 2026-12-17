@@ -1,8 +1,8 @@
 //! Every command with a shortcut. The same table binds the keys and fills the Ctrl+K menu.
 
 use crate::{
-    DeleteNote, ExportHtml, FindInNote, GoToHeading, MoveNote, NewNote, NextNote, OpenPath, PreviousNote, Quit, RenameNote, ReplaceInNote, Save,
-    SaveAs, TodaysNote, ToggleSettings, ToggleSidebar, ZoomIn, ZoomOut,
+    AddFolder, DeleteNote, ExportHtml, FindInNote, GoToHeading, MoveNote, NewNote, NextNote, OpenPath, PreviousNote, Quit, RenameNote, ReplaceInNote, Save,
+    RemoveFolder, SaveAs, TodaysNote, ToggleSettings, ToggleSidebar, ZoomIn, ZoomOut,
     editor::{self, DeleteLines, DuplicateLines, Format, InsertImage, InsertLink, Kind, MoveLines, Redo, SelectAll, ToggleTask, TurnInto, Undo},
     find, palette, settings,
 };
@@ -41,6 +41,8 @@ pub fn all() -> Vec<Command> {
     vec![
         global("New note", "secondary-n", NewNote),
         global("Open file", "secondary-o", OpenPath),
+        global("Add folder to the sidebar", "", AddFolder),
+        global("Remove this folder from the sidebar", "", RemoveFolder),
         global("Save", "secondary-s", Save),
         global("Save as", "secondary-shift-s", SaveAs),
         global("Rename note", "f2", RenameNote),

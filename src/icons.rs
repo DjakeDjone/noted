@@ -13,6 +13,7 @@ impl AssetSource for Icons {
         }
         let artwork = match path {
             "plus" => r#"<path d="M5 12h14M12 5v14"/>"#,
+            "close" => r#"<path d="M6 6l12 12M18 6 6 18"/>"#,
             "search" => r#"<circle cx="10.5" cy="10.5" r="7"/><path d="m16 16 5 5"/>"#,
             "sidebar" => r#"<rect x="2.5" y="4" width="19" height="16" rx="3"/><path d="M9 4v16"/>"#,
             "note" => r#"<path d="M14 2.5H6a2 2 0 0 0-2 2v15a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-11zM14 3v5.5h5.5M8 13h8m-8 4h5"/>"#,
