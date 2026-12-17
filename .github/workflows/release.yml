@@ -1,0 +1,39 @@
+# Builds Noted for Linux when a version tag (v0.1.0, …) is pushed, and attaches it to that tag's GitHub release.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  linux:
+    # The oldest supported runner, so the binary runs on older glibc versions too.
+    runs-on: ubuntu-22.04
+    env:
+      # Lets llama.cpp use AVX2 and FMA, for fast autocomplete: every x86-64 CPU since about 2015.
+      RUSTFLAGS: -C target-cpu=x86-64-v3
+    steps:
+      - uses: actions/checkout@v5
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake clang libxkbcommon-x11-dev libx11-xcb-dev \
+            libwayland-dev libfontconfig-dev libfreetype-dev libvulkan-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --locked
+      - name: Package
+        run: |
+          mkdir -p dist/assets
+          cp target/release/noted LICENSE NOTICE.md dist/
+          cp -r assets/icons dist/assets/
+          tar -czf noted-x86_64-linux.tar.gz -C dist .
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        # A re-run replaces the file in the release it made before.
+        run: |
+          gh release create "$GITHUB_REF_NAME" noted-x86_64-linux.tar.gz --generate-notes \
+            || gh release upload "$GITHUB_REF_NAME" noted-x86_64-linux.tar.gz --clobber
