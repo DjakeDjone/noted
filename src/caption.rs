@@ -136,13 +136,13 @@ pub fn describe(image: &[u8]) -> io::Result<String> {
     let chunks = encoder
         .tokenize(MtmdInputText { text, add_special: true, parse_special: true }, &[&bitmap])
         .map_err(io::Error::other)?;
-    let mut pos = chunks.eval_chunks(encoder, &mut ctx, 0, 0, CONTEXT as i32, true).map_err(io::Error::other)?;
+    let start = chunks.eval_chunks(encoder, &mut ctx, 0, 0, CONTEXT as i32, true).map_err(io::Error::other)?;
 
     let vocab = model.vocab();
     let mut sampler = LlamaSampler::greedy();
     let mut batch = LlamaBatch::new(1, 1);
     let mut bytes = Vec::new();
-    for _ in 0..MAX_TOKENS {
+    for pos in (start..).take(MAX_TOKENS) {
         let token = sampler.sample(&ctx, -1);
         if vocab.is_eog(token) {
             break;
@@ -155,7 +155,6 @@ pub fn describe(image: &[u8]) -> io::Result<String> {
         batch.clear();
         batch.add(token, pos, &[0], true).map_err(io::Error::other)?;
         ctx.decode(&mut batch).map_err(io::Error::other)?;
-        pos += 1;
     }
     let text = String::from_utf8_lossy(&bytes);
     caption(&text).ok_or_else(|| io::Error::other(format!("no description in {text:?}")))

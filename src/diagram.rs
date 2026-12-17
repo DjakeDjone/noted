@@ -326,6 +326,9 @@ struct Geometry {
     labels: Vec<Option<Point<f32>>>,
 }
 
+/// Starts dragging a box when the mouse goes down on it.
+pub type Grab = Box<dyn Fn(&MouseDownEvent, &mut Window, &mut App)>;
+
 impl Shake {
     pub fn new(graph: Arc<Graph>) -> Self {
         let n = graph.nodes.len();
@@ -462,7 +465,7 @@ impl Shake {
     pub fn render(
         &mut self,
         scale: f32,
-        grab: impl Fn(usize) -> Box<dyn Fn(&MouseDownEvent, &mut Window, &mut App)>,
+        grab: impl Fn(usize) -> Grab,
     ) -> Div {
         let graph = self.graph.clone();
         let offsets = self.offsets.clone();

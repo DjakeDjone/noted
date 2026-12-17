@@ -2430,7 +2430,7 @@ impl Editor {
                     window.request_animation_frame();
                 }
                 let scale = theme::zoom().min(f32::from(room) / shake.frame().size.width);
-                let grab = |node: usize| -> Box<dyn Fn(&MouseDownEvent, &mut Window, &mut App)> {
+                let grab = |node: usize| -> diagram::Grab {
                     Box::new(cx.listener(move |this, event: &MouseDownEvent, window, cx| {
                         cx.stop_propagation();
                         window.focus(&this.focus);
