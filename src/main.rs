@@ -6,6 +6,7 @@ mod editor;
 mod export;
 mod find;
 mod fonts;
+mod graph;
 mod grammar;
 mod icons;
 mod markdown;
@@ -19,6 +20,7 @@ mod theme;
 
 use editor::{Editor, EditorEvent};
 use find::{Find, FindClosed};
+use graph::{Graph, GraphEvent};
 use futures::{FutureExt, future::Shared};
 use gpui::{prelude::*, *};
 use icons::icon;
@@ -41,7 +43,7 @@ actions!(
     noted,
     [
         Quit, Save, SaveAs, NewNote, OpenPath, NextNote, PreviousNote, ToggleSidebar, TogglePalette, ToggleSettings, FindInNote, ReplaceInNote,
-        ZoomIn, ZoomOut, RenameNote, MoveNote, DeleteNote, TodaysNote, GoToHeading, ExportHtml, AddFolder, RemoveFolder
+        ZoomIn, ZoomOut, RenameNote, MoveNote, DeleteNote, TodaysNote, GoToHeading, ExportHtml, AddFolder, RemoveFolder, ToggleGraph
     ]
 );
 
@@ -78,6 +80,7 @@ struct Workspace {
     sidebar: bool,
     palette: Option<Entity<Palette>>,
     settings: Option<Entity<Settings>>,
+    graph: Option<Entity<Graph>>,
     find: Option<Entity<Find>>,
     error: Option<SharedString>,
     save: Option<Task<()>>,
@@ -132,6 +135,7 @@ impl Workspace {
             sidebar: true,
             palette: None,
             settings: None,
+            graph: None,
             find: None,
             error: None,
             save: None,
@@ -739,8 +743,9 @@ impl Workspace {
     }
 
     fn toggle_settings(&mut self, _: &ToggleSettings, window: &mut Window, cx: &mut Context<Self>) {
+        let open = self.settings.is_some();
         self.close_palette(window, cx);
-        if self.settings.take().is_some() {
+        if open {
             return;
         }
         let settings = cx.new(|cx| Settings::new(window, cx));
@@ -753,6 +758,21 @@ impl Workspace {
         })
         .detach();
         self.settings = Some(settings);
+    }
+
+    fn toggle_graph(&mut self, _: &ToggleGraph, window: &mut Window, cx: &mut Context<Self>) {
+        let open = self.graph.is_some();
+        self.close_palette(window, cx);
+        if open {
+            return;
+        }
+        let graph = cx.new(|cx| Graph::new(self.entries.clone(), &self.note.path, window, cx));
+        cx.subscribe_in(&graph, window, |this, _, event, window, cx| match event {
+            GraphEvent::Open(path) => this.open(path.clone(), window, cx),
+            GraphEvent::Close => this.close_palette(window, cx),
+        })
+        .detach();
+        self.graph = Some(graph);
     }
 
     /// Opens the find bar, or focuses it; `replace` shows and focuses the replacement too.
@@ -776,6 +796,7 @@ impl Workspace {
     fn close_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.palette = None;
         self.settings = None;
+        self.graph = None;
         window.focus(&self.editor.focus_handle(cx));
         cx.notify();
     }
@@ -984,6 +1005,9 @@ impl Workspace {
                     .child(self.search_button(cx))
                     .child(action_row("plus", "New note", "secondary-n").on_click(
                         cx.listener(|this, _, window, cx| this.new_note(&NewNote, window, cx)),
+                    ))
+                    .child(action_row("graph", "Graph view", "secondary-shift-g").on_click(
+                        cx.listener(|this, _, window, cx| this.toggle_graph(&ToggleGraph, window, cx)),
                     )),
             )
             .child(
@@ -1124,6 +1148,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::toggle_sidebar))
             .on_action(cx.listener(Self::toggle_palette))
             .on_action(cx.listener(Self::toggle_settings))
+            .on_action(cx.listener(Self::toggle_graph))
             .on_action(cx.listener(|this, _: &FindInNote, window, cx| this.find(false, window, cx)))
             .on_action(cx.listener(|this, _: &ReplaceInNote, window, cx| this.find(true, window, cx)))
             .on_action(cx.listener(|this, _: &ZoomIn, window, _| this.zoom(1, window)))
@@ -1152,8 +1177,13 @@ impl Render for Workspace {
                     .bg(theme::background())
                     .flex()
                     .flex_col()
-                    .child(div().flex_1().min_h_0().child(self.editor.clone()))
-                    .children(self.render_backlinks(cx))
+                    // The graph and the settings open as pages in place of the note.
+                    .child(div().flex_1().min_h_0().map(|this| match (&self.graph, &self.settings) {
+                        (Some(graph), _) => this.child(graph.clone()),
+                        (None, Some(settings)) => this.child(settings.clone()),
+                        (None, None) => this.child(self.editor.clone()),
+                    }))
+                    .when(self.graph.is_none() && self.settings.is_none(), |this| this.children(self.render_backlinks(cx)))
                     .when(!self.sidebar, |this| {
                         this.child(
                             div()
@@ -1175,7 +1205,6 @@ impl Render for Workspace {
                     .children(self.find.clone()),
             )
             .children(self.palette.clone())
-            .children(self.settings.clone())
     }
 }
 

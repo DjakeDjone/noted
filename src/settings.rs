@@ -85,6 +85,23 @@ impl Settings {
 /// The panel's width; the theme previews and the descriptions need the room.
 const WIDTH: f32 = 600.;
 
+/// The Esc button that leaves a page (settings, graph) for the note.
+pub fn close_button() -> Stateful<Div> {
+    div()
+        .id("close")
+        .h(px(22.))
+        .px(px(7.))
+        .flex()
+        .items_center()
+        .rounded(px(5.))
+        .cursor_pointer()
+        .bg(theme::key())
+        .text_size(px(11.5))
+        .text_color(theme::soft())
+        .hover(|style| style.text_color(theme::heading()))
+        .child("Esc")
+}
+
 fn section(name: &'static str) -> Div {
     div()
         .px(px(4.))
@@ -178,7 +195,7 @@ fn preview(theme: &theme::Theme, selected: bool) -> Div {
 }
 
 impl Render for Settings {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (current, translucent, captions) = (theme::current_index(), theme::translucent(), theme::captions());
         let themes = THEMES.iter().enumerate().map(|(ix, option)| {
             let selected = ix == current;
@@ -258,39 +275,30 @@ impl Render for Settings {
                 .into_any_element(),
             );
         }
+        // A page in place of the note, scrolled as a whole.
         div()
-            .absolute()
+            .id("settings-page")
             .size_full()
-            .occlude()
-            .bg(theme::shade())
+            .overflow_y_scroll()
             .flex()
             .flex_col()
             .items_center()
-            .pt(px(72.))
+            .pt(px(48.))
             .px(px(16.))
             .key_context("Settings")
             .track_focus(&self.focus)
             .on_action(cx.listener(|_, _: &Close, _, cx| cx.emit(SettingsEvent::Close)))
-            .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| cx.emit(SettingsEvent::Close)))
             .child(
                 div()
                     .id("settings")
                     .w(px(WIDTH))
                     .max_w_full()
-                    .max_h(window.viewport_size().height - px(96.))
-                    .overflow_y_scroll()
+                    .flex_none()
                     .px(px(20.))
-                    .pt(px(16.))
-                    .pb(px(20.))
+                    .pb(px(48.))
                     .flex()
                     .flex_col()
-                    .rounded(px(12.))
-                    .border_1()
-                    .border_color(theme::outline())
-                    .bg(theme::surface())
-                    .shadow_xl()
                     .text_size(px(14.))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(
                         div()
                             .px(px(4.))
@@ -304,22 +312,7 @@ impl Render for Settings {
                                     .text_color(theme::heading())
                                     .child("Settings"),
                             )
-                            .child(
-                                div()
-                                    .id("close")
-                                    .h(px(22.))
-                                    .px(px(7.))
-                                    .flex()
-                                    .items_center()
-                                    .rounded(px(5.))
-                                    .cursor_pointer()
-                                    .bg(theme::key())
-                                    .text_size(px(11.5))
-                                    .text_color(theme::soft())
-                                    .hover(|style| style.text_color(theme::heading()))
-                                    .child("Esc")
-                                    .on_click(cx.listener(|_, _, _, cx| cx.emit(SettingsEvent::Close))),
-                            ),
+                            .child(close_button().on_click(cx.listener(|_, _, _, cx| cx.emit(SettingsEvent::Close)))),
                     )
                     .child(section("APPEARANCE"))
                     .child(div().flex().gap(px(12.)).children(themes))

@@ -6,7 +6,7 @@ use crate::{
     fonts, grammar,
     icons::icon,
     markdown::{self, Block, Callout, Display, Doc, Line, Marker},
-    notes::Entry,
+    notes::{self, Entry},
     palette::{self, Heading, opening},
     script::Language,
     syntax::Token,
@@ -170,9 +170,9 @@ pub enum EditorEvent {
     Failed(String),
 }
 
-/// The list under a `:name` or a `[[link` being typed.
+/// The list under a `:name`, a `[[link` or a `[link](path` being typed.
 struct Picker {
-    /// Where the `:name` or `[[` starts.
+    /// Where the `:name`, `[[` or path starts.
     start: usize,
     choices: Vec<Choice>,
     selected: usize,
@@ -1115,7 +1115,7 @@ impl Editor {
         cx.notify();
     }
 
-    /// Lists the notes whose name fits the `[[link` being typed before the caret.
+    /// Lists the notes whose name fits the `[[link` or `[link](path` being typed before the caret.
     fn pick_note(&mut self, cx: &mut Context<Self>) {
         let at = self.head;
         if self.picker.is_some() || self.anchor != at || self.marked.is_some() || !self.prose(at) {
@@ -1123,14 +1123,21 @@ impl Editor {
         }
         let line = &self.doc.lines[self.doc.line_at(at)];
         let before = &self.text[line.start..at];
-        let Some(open) = before.rfind("[[") else { return };
-        let typed = &before[open + 2..];
-        if typed.contains([']', '|', '#']) {
+        // Whichever link is opened last; `![alt](` is an image and `](http:` a web address, which aren't notes.
+        let (open, wiki) = match (before.rfind("[[").map(|ix| ix + 2), before.rfind("](").map(|ix| ix + 2)) {
+            (Some(wiki), path) if path.is_none_or(|path| path < wiki) => (wiki, true),
+            (_, Some(path)) => (path, false),
+            _ => return,
+        };
+        let typed = &before[open..];
+        let image = || before[..open].rfind('[').is_some_and(|ix| before[..ix].ends_with('!'));
+        if typed.contains([']', '|', '#']) || !wiki && (typed.contains(['(', ')', ':']) || image()) {
             return;
         }
         let mut found: Vec<_> = self
             .notes
             .iter()
+            .filter(|note| wiki || !note.draft)
             .filter_map(|note| Some((palette::fuzzy(typed, &note.name)?.0, note)))
             .collect();
         found.sort_by_key(|(score, _)| -score);
@@ -1138,6 +1145,10 @@ impl Editor {
             .into_iter()
             .take(8)
             .map(|(_, note)| {
+                if !wiki {
+                    let insert = format!("{})", notes::relative_link(&self.directory, &note.path));
+                    return Choice { shown: note.name.clone().into(), hint: note.folder.clone().into(), insert };
+                }
                 // A name in more than one folder needs its folder.
                 let twins = self.notes.iter().filter(|other| other.name.eq_ignore_ascii_case(&note.name)).count();
                 let name = if twins > 1 && !note.folder.is_empty() { format!("{}/{}", note.folder, note.name) } else { note.name.clone() };
@@ -1145,7 +1156,8 @@ impl Editor {
             })
             .collect();
         if !choices.is_empty() {
-            self.picker = Some(Picker { start: line.start + open, choices, selected: 0 });
+            // A wiki choice brings its own `[[`.
+            self.picker = Some(Picker { start: line.start + open - if wiki { 2 } else { 0 }, choices, selected: 0 });
         }
         cx.notify();
     }
@@ -1162,6 +1174,8 @@ impl Editor {
         let mut end = self.head;
         if insert.starts_with("[[") && self.text[end..].starts_with("]]") {
             end += 2;
+        } else if insert.ends_with(')') && self.text[end..].starts_with(')') {
+            end += 1;
         }
         let caret = picker.start + insert.len();
         self.step(picker.start..end, insert, (caret, caret), cx);
@@ -1610,6 +1624,8 @@ impl Editor {
         let caret = if inner.is_empty() { range.start + 1 } else { range.end + 3 };
         let new = format!("[{inner}]()");
         self.edit(range, &new, (caret, caret), cx);
+        // The caret is in the `()` when text was selected: offer notes to link to.
+        self.pick(cx);
     }
 
     fn toggle_task(&mut self, ix: usize, cx: &mut Context<Self>) {
@@ -3497,6 +3513,38 @@ mod tests {
         cx.simulate_input(" [[zzz");
         cx.simulate_keystrokes("enter");
         assert_eq!(editor.read_with(cx, |editor, _| editor.text.clone()), "See [[Recipes]] [[Old/Plan]] [[zzz\n");
+    }
+
+    #[gpui::test]
+    fn markdown_links_offer_note_paths(cx: &mut TestAppContext) {
+        let (editor, cx) = open(cx, "");
+        let entry = |name: &str, folder: &str| crate::notes::Entry {
+            path: PathBuf::from(format!("/n/{folder}/{name}.md")),
+            name: name.into(),
+            draft: false,
+            folder: folder.into(),
+            root: PathBuf::new(),
+        };
+        editor.update(cx, |editor, _| {
+            editor.set_directory("/n/Work".into());
+            editor.set_notes(&[entry("Big plan", "Work"), entry("Recipes", "")]);
+        });
+        let text = |cx: &mut gpui::VisualTestContext| editor.read_with(cx, |editor, _| editor.text.clone());
+        cx.simulate_input("[food](rec");
+        cx.simulate_keystrokes("enter");
+        assert_eq!(text(cx), "[food](../Recipes.md)");
+        // Ctrl+L on selected text puts the caret in the `()` and offers every note right away.
+        cx.simulate_input(" plan");
+        editor.update(cx, |editor, cx| editor.select(22, 26, cx));
+        cx.simulate_keystrokes("secondary-l enter");
+        assert_eq!(text(cx), "[food](../Recipes.md) [plan](Big%20plan.md)");
+        // Not in images or web addresses.
+        cx.simulate_input(" ![x](re");
+        cx.simulate_keystrokes("enter");
+        assert!(text(cx).ends_with("![x](re\n"));
+        cx.simulate_input("[x](https:re");
+        cx.simulate_keystrokes("enter");
+        assert!(text(cx).ends_with("[x](https:re\n"));
     }
 
     #[gpui::test]

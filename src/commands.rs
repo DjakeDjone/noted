@@ -2,9 +2,9 @@
 
 use crate::{
     AddFolder, DeleteNote, ExportHtml, FindInNote, GoToHeading, MoveNote, NewNote, NextNote, OpenPath, PreviousNote, Quit, RenameNote, ReplaceInNote, Save,
-    RemoveFolder, SaveAs, TodaysNote, ToggleSettings, ToggleSidebar, ZoomIn, ZoomOut,
+    RemoveFolder, SaveAs, TodaysNote, ToggleGraph, ToggleSettings, ToggleSidebar, ZoomIn, ZoomOut,
     editor::{self, DeleteLines, DuplicateLines, Format, InsertImage, InsertLink, Kind, MoveLines, Redo, SelectAll, ToggleTask, TurnInto, Undo},
-    find, palette, settings,
+    find, graph, palette, settings,
 };
 use gpui::{Action, App, KeyBinding};
 
@@ -54,6 +54,7 @@ pub fn all() -> Vec<Command> {
         global("Next note", "ctrl-tab", NextNote),
         global("Previous note", "ctrl-shift-tab", PreviousNote),
         global("Toggle sidebar", "secondary-b", ToggleSidebar),
+        global("Graph view", "secondary-shift-g", ToggleGraph),
         global("Settings", "secondary-,", ToggleSettings),
         global("Find in note", "secondary-f", FindInNote),
         global("Zoom in", "secondary-+", ZoomIn),
@@ -93,6 +94,7 @@ pub fn bind_keys(cx: &mut App) {
     palette::bind_keys(cx);
     find::bind_keys(cx);
     settings::bind_keys(cx);
+    graph::bind_keys(cx);
     cx.bind_keys(all().into_iter().filter_map(|command| command.binding));
     // + is Shift+= on US keyboards.
     cx.bind_keys([KeyBinding::new("secondary-=", ZoomIn, None)]);

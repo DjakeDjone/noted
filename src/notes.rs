@@ -230,6 +230,36 @@ pub fn backlinks(entries: &[Entry], path: &Path) -> Vec<Entry> {
         .collect()
 }
 
+/// Every link between two listed notes, as indices into `entries`: each pair once, either way round.
+// shortcut: reads every note, like `backlinks`; share one link index with it if folders reach thousands of notes.
+pub fn links(entries: &[Entry]) -> Vec<(usize, usize)> {
+    let index: std::collections::HashMap<&Path, usize> = entries.iter().enumerate().map(|(ix, entry)| (entry.path.as_path(), ix)).collect();
+    let mut links = Vec::new();
+    for (from, entry) in entries.iter().enumerate() {
+        let Ok(text) = fs::read_to_string(&entry.path) else { continue };
+        let folder = entry.path.parent().unwrap_or(Path::new(""));
+        for link in crate::markdown::parse(&text).links {
+            if let Some(&to) = target(entries, folder, &link.target, link.wiki).and_then(|path| index.get(path.as_path()))
+                && to != from
+            {
+                links.push((from.min(to), from.max(to)));
+            }
+        }
+    }
+    links.sort_unstable();
+    links.dedup();
+    links
+}
+
+/// How a note in `folder` links to `path`: `Plan.md`, `Work/Plan.md` or `../Plan.md`, spaces as `%20`.
+pub fn relative_link(folder: &Path, path: &Path) -> String {
+    let (from, to): (Vec<_>, Vec<_>) = (folder.components().collect(), path.components().collect());
+    let shared = from.iter().zip(&to).take_while(|(a, b)| a == b).count();
+    let up = std::iter::repeat_n("..".to_string(), from.len() - shared);
+    let down = to[shared..].iter().map(|part| part.as_os_str().to_string_lossy().into_owned());
+    up.chain(down).collect::<Vec<_>>().join("/").replace(' ', "%20")
+}
+
 /// Gives a note another name or place, which must be free.
 pub fn rename(from: &Path, to: &Path) -> io::Result<()> {
     if to.exists() {
@@ -550,6 +580,8 @@ mod tests {
         let names = |entries: Vec<Entry>| entries.into_iter().map(|entry| entry.name).collect::<Vec<_>>();
         assert_eq!(names(backlinks(&entries, &root.join("Work/Plan.md"))), ["A", "b", "Old", "z"]);
         assert_eq!(names(backlinks(&entries, &root.join("b.md"))), ["Plan", "z"]);
+        // A, b, Plan, Old, z: everyone links Plan, and Plan and z reach b; Plan's link to itself is left out.
+        assert_eq!(links(&entries), [(0, 2), (1, 2), (1, 4), (2, 3), (2, 4)]);
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -562,6 +594,10 @@ mod tests {
         );
         assert_eq!(relink("[a](My%20note.md)", "My note", "Yours").unwrap(), "[a](Yours.md)");
         assert_eq!(relink("[[Other]]", "Old", "New"), None);
+        let link = |folder: &str, path: &str| relative_link(Path::new(folder), Path::new(path));
+        assert_eq!(link("/n/a", "/n/a/My note.md"), "My%20note.md");
+        assert_eq!(link("/n/a", "/n/a/b/c.md"), "b/c.md");
+        assert_eq!(link("/n/a/b", "/n/x/c.md"), "../../x/c.md");
     }
 
     #[test]
