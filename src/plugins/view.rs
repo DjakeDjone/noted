@@ -13,6 +13,10 @@ const MAX_PARTS: usize = 1500;
 const MAX_TEXT: usize = 2000;
 /// The longest side of a picture, which then takes 64 MB of graphics memory.
 const MAX_SIDE: f32 = 2048.;
+/// How large all of a drawing's pictures may be together: as one that's MAX_SIDE on each side.
+const MAX_AREA: f32 = MAX_SIDE * MAX_SIDE;
+/// Reading SVG that is nested deeper could overflow the thread's stack, which would end Noted.
+const MAX_DEPTH: usize = 200;
 
 /// Something drawn, and the JSON it came from, which tells whether it changed.
 pub struct Drawing {
@@ -39,7 +43,7 @@ enum View {
 pub type Click = Rc<dyn Fn(u64, &mut Window, &mut App)>;
 
 pub fn parse(json: &Value) -> Drawing {
-    let mut left = MAX_PARTS;
+    let mut left = Left { parts: MAX_PARTS, area: MAX_AREA };
     let foreign: HashSet<char> = json.to_string().chars().filter(|c| !c.is_ascii()).collect();
     Drawing { json: json.clone(), root: part(json, &mut left), foreign: foreign.into_iter().collect() }
 }
@@ -53,11 +57,17 @@ pub fn message(text: &str, error: bool) -> Drawing {
     Drawing { json: Value::Null, root: plain(text, error), foreign: String::new() }
 }
 
-fn part(json: &Value, left: &mut usize) -> View {
-    if *left == 0 {
+/// How much more fits in a drawing.
+struct Left {
+    parts: usize,
+    area: f32,
+}
+
+fn part(json: &Value, left: &mut Left) -> View {
+    if left.parts == 0 {
         return plain("…", false);
     }
-    *left -= 1;
+    left.parts -= 1;
     let text = |key: &str| -> SharedString {
         let text = json[key].as_str().unwrap_or_default();
         match text.char_indices().nth(MAX_TEXT) {
@@ -70,7 +80,7 @@ fn part(json: &Value, left: &mut usize) -> View {
     let mut parts = |list: &Value| -> Vec<View> {
         let list = list.as_array().map(Vec::as_slice).unwrap_or_default();
         // The one after the last allowed shows that there was more.
-        let shown = list.len().min(*left + 1);
+        let shown = list.len().min(left.parts + 1);
         list[..shown].iter().map(|json| part(json, left)).collect()
     };
     match json["kind"].as_str() {
@@ -88,12 +98,58 @@ fn part(json: &Value, left: &mut usize) -> View {
             table.extend(rows.iter().take(MAX_PARTS).map(parts).take_while(|row| !row.is_empty()));
             View::Table(table)
         }
-        Some("svg") => match diagram::rasterize(json["source"].as_str().unwrap_or_default(), MAX_SIDE) {
-            Some((image, size)) => View::Picture(image, size),
-            None => plain("This SVG can't be drawn", true),
-        },
+        Some("svg") => {
+            let source = json["source"].as_str().unwrap_or_default();
+            match Some(source).filter(|source| left.area > 0. && is_safe(source)).and_then(|source| diagram::rasterize(source, MAX_SIDE)) {
+                Some((image, size)) => {
+                    left.area -= size.width * size.height;
+                    View::Picture(image, size)
+                }
+                None => plain("This SVG can't be drawn", true),
+            }
+        }
         _ => plain("", false),
     }
+}
+
+/// Whether SVG isn't nested too deeply and has no filters, which can take minutes. It needn't be valid.
+fn is_safe(svg: &str) -> bool {
+    let (mut depth, mut rest) = (0, svg);
+    while let Some(at) = rest.find('<') {
+        rest = &rest[at..];
+        let skipped = [("<!--", "-->"), ("<![CDATA[", "]]>"), ("<?", "?>")].iter().find(|(start, _)| rest.starts_with(start));
+        if let Some((start, end)) = skipped {
+            let Some(at) = rest[start.len()..].find(end) else { return true };
+            rest = &rest[start.len() + at + end.len()..];
+            continue;
+        }
+        // A DOCTYPE can define shorthands for more of the same.
+        if rest.starts_with("<!") {
+            return false;
+        }
+        let mut quote = None;
+        let end = rest.find(|c| {
+            match quote {
+                Some(open) if c == open => quote = None,
+                None if c == '"' || c == '\'' => quote = Some(c),
+                _ => {}
+            }
+            quote.is_none() && c == '>'
+        });
+        let Some(end) = end else { return true };
+        let tag = &rest[1..end];
+        if tag.starts_with('/') {
+            depth -= 1;
+        } else if !tag.ends_with('/') {
+            depth += 1;
+        }
+        let name = tag.split([' ', '\t', '\r', '\n', '/']).next().unwrap_or_default();
+        if depth > MAX_DEPTH as isize || name.rsplit(':').next() == Some("filter") {
+            return false;
+        }
+        rest = &rest[end + 1..];
+    }
+    true
 }
 
 impl View {
@@ -253,9 +309,8 @@ impl Drawing {
     pub fn forget(&self, cx: &mut App) {
         let mut pictures = Vec::new();
         self.root.pictures(&mut pictures);
-        for picture in pictures {
-            cx.drop_image(picture, None);
-        }
+        // Later, as gpui passes over a window that's being updated.
+        cx.defer(move |cx| pictures.into_iter().for_each(|picture| cx.drop_image(picture, None)));
     }
 }
 
@@ -269,7 +324,7 @@ impl Drawing {
 #[cfg(test)]
 mod tests {
     // Not everything: gpui has a `test` of its own.
-    use super::{MAX_PARTS, MAX_TEXT, View, parse};
+    use super::{MAX_PARTS, MAX_TEXT, View, is_safe, parse};
     use serde_json::json;
 
     #[test]
@@ -287,5 +342,19 @@ mod tests {
         let svg = |size: u32| json!({ "kind": "svg", "source": format!("<svg xmlns='http://www.w3.org/2000/svg' width='{size}' height='{size}'><rect width='5' height='5'/></svg>") });
         assert!(matches!(parse(&svg(50)).root, View::Picture(..)));
         assert!(matches!(parse(&svg(100_000)).root, View::Text { error: true, .. }));
+        // The first two fill the drawing.
+        let View::Row(parts) = parse(&json!({ "kind": "row", "children": vec![svg(1500); 4] })).root else { panic!() };
+        assert_eq!(parts.iter().filter(|part| matches!(part, View::Picture(..))).count(), 2);
+    }
+
+    #[test]
+    fn svg_that_could_end_noted_is_refused() {
+        let nested = |open: &str, count: usize| format!("<svg xmlns='http://www.w3.org/2000/svg' width='9' height='9'>{}", open.repeat(count));
+        assert!(is_safe(&nested("<g></g>", 9000)) && is_safe(&nested("<path d='M0 0'/>", 9000)) && is_safe(&nested("<g>", 100)));
+        assert!(!is_safe(&nested("<g>", 20_000)));
+        // These only look closed.
+        assert!(!is_safe(&nested("<g id=\"/>\">", 9000)) && !is_safe(&nested("<g><!-- </g> -->", 9000)));
+        assert!(!is_safe(&nested("<filter id='a'>", 1)) && !is_safe("<!DOCTYPE svg><svg/>"));
+        assert!(matches!(parse(&json!({ "kind": "svg", "source": nested("<g>", 20_000) })).root, View::Text { error: true, .. }));
     }
 }

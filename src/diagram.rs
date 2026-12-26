@@ -26,6 +26,8 @@ const FONT: f32 = 14.;
 /// The bundled text font, so diagrams match the notes, and system fonts for other scripts.
 static OPTIONS: LazyLock<usvg::Options<'static>> = LazyLock::new(|| {
     let mut options = usvg::Options::default();
+    // An image in an SVG can only be data in it: plugins draw too, and mustn't have files opened.
+    options.image_href_resolver.resolve_string = Box::new(|_, _| None);
     let fonts = Arc::make_mut(&mut options.fontdb);
     fonts.load_font_data(include_bytes!("../assets/fonts/Inter-Regular.ttf").to_vec());
     fonts.load_system_fonts();

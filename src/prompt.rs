@@ -1,10 +1,13 @@
 //! Questions with a few answers. gpui's own, for systems without a native one, needs
 //! system fonts, which Noted doesn't load.
 
-use crate::{fonts, theme};
+use crate::{
+    fonts,
+    theme::{self, px},
+};
 use gpui::{
     App, AppContext, Context, EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement, KeyDownEvent, ParentElement, PromptButton,
-    PromptResponse, Render, SharedString, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
+    PromptResponse, Render, SharedString, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder,
 };
 
 struct Prompt {
@@ -58,6 +61,8 @@ impl Render for Prompt {
             .occlude()
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| match event.keystroke.key.as_str() {
+                // The Enter that chose the command, held a little long, isn't an answer.
+                _ if event.is_held => {}
                 "enter" => cx.emit(PromptResponse(0)),
                 "escape" => cx.emit(PromptResponse(this.answers.len().saturating_sub(1))),
                 _ => {}
@@ -103,6 +108,13 @@ mod tests {
             cx.run_until_parked();
             cx.simulate_keystrokes(key);
             assert_eq!(answer.try_recv(), Ok(Some(expected)));
+        }
+        // Still held from choosing the command.
+        let mut answer = cx.update(|window, cx| window.prompt(PromptLevel::Info, "Sure?", None, &["Yes", "No"], cx));
+        cx.run_until_parked();
+        cx.simulate_event(gpui::KeyDownEvent { keystroke: gpui::Keystroke::parse("enter").unwrap(), is_held: true });
+        assert_eq!(answer.try_recv(), Ok(None));
+        {
         }
     }
 }

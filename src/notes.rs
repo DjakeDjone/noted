@@ -334,11 +334,14 @@ pub fn rename(from: &Path, to: &Path) -> io::Result<()> {
     fs::rename(from, to)
 }
 
-/// `text`, of a note that was in `folder` and is now in `new_folder`, with its links changed for
-/// the note that moved from `from` to `to`: links to it lead to `to`, and when `text` is that note's
-/// own, its relative links still lead where they did. `entries` are the notes before the move, and
-/// `root` is the sidebar folder `to` is in. Call it before moving the file. `None` if nothing changed.
-pub fn relink(text: &str, folder: &Path, new_folder: &Path, entries: &[Entry], from: &Path, to: &Path, root: &Path) -> Option<String> {
+/// `text`, of the note at `path`, with its links changed for notes that move: `moved` gives a path its new
+/// place, or the same one. Links to a note that moves lead to its new place, and if this one does, its relative
+/// links still lead where they did. `entries` are the notes before the move, and `root` is the sidebar folder of
+/// the new places. Call it before moving files. `None` if nothing changed.
+pub fn relink(text: &str, path: &Path, entries: &[Entry], moved: &impl Fn(&Path) -> PathBuf, root: &Path) -> Option<String> {
+    let new_path = moved(path);
+    let parent = |path: &Path| path.parent().map(Path::to_path_buf).unwrap_or_default();
+    let (folder, new_folder) = (&parent(path), &parent(&new_path));
     let doc = crate::markdown::parse(text);
     let images = doc.lines.iter().flat_map(|line| &line.images).map(|image| (image.range.clone(), image.target.clone(), text[image.range.start..].starts_with("![[")));
     let mut changes: Vec<(std::ops::Range<usize>, String)> = Vec::new();
@@ -347,7 +350,8 @@ pub fn relink(text: &str, folder: &Path, new_folder: &Path, entries: &[Entry], f
         if name.is_empty() || dest.contains("://") || dest.starts_with("mailto:") {
             continue;
         }
-        let new = if target(entries, folder, &dest, wiki).as_deref() == Some(from) {
+        let to = target(entries, folder, &dest, wiki).map(|from| (moved(&from), from)).filter(|(to, from)| to != from);
+        let new = if let Some((to, _)) = &to {
             if !wiki {
                 relative_link(new_folder, to)
             } else if name.contains('/') {
@@ -363,7 +367,7 @@ pub fn relink(text: &str, folder: &Path, new_folder: &Path, entries: &[Entry], f
             if !path.exists() {
                 continue;
             }
-            relative_link(new_folder, &path)
+            relative_link(new_folder, &moved(&path))
         } else {
             continue;
         };
@@ -571,6 +575,9 @@ pub fn keep_version(drafts: &Path, path: &Path, text: &str, forced: bool) -> io:
     }
     let folder = history_folder(drafts, path);
     fs::create_dir_all(&folder)?;
+    // A note only its owner may read has no copies that others can.
+    #[cfg(unix)]
+    fs::set_permissions(&folder, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
     // Says whose versions they are, for anyone looking.
     fs::write(folder.join("note"), path.as_os_str().as_encoded_bytes())?;
     let time = versions.first().map_or(now, |(time, _)| now.max(time + 1));
@@ -777,7 +784,12 @@ mod tests {
         }
         let entries = tree(&root, &Sort::Name);
         let (from, to) = (root.join("Old.md"), root.join("Projects/New name.md"));
-        let relink = |text: &str, folder: &Path, new_folder: &Path| relink(text, folder, new_folder, &entries, &from, &to, &root);
+        let moved = |path: &Path| if path == from { to.clone() } else { path.to_path_buf() };
+        // In a note in `folder`, or for another `new_folder` in the note that moves.
+        let relink = |text: &str, folder: &Path, new_folder: &Path| {
+            let path = if folder == new_folder { folder.join("Me.md") } else { from.clone() };
+            relink(text, &path, &entries, &moved, &root)
+        };
 
         let text = "[[Old]] [[old|it]] [[Old#Part]] ![[Old]] [[Older]] [a](Old.md) [b](Old.md#x) [c](Old.mdx) `[[Old]]` Old";
         assert_eq!(
@@ -788,7 +800,7 @@ mod tests {
         let work = root.join("Work");
         assert_eq!(relink("[a](../Old.md) [[Old.md]]", &work, &work).unwrap(), "[a](../Projects/New%20name.md) [[New name.md]]");
         let (x, y) = (work.join("x.md"), root.join("Projects/y.md"));
-        assert_eq!(super::relink("[[Work/x|it]] [[x]]", &root, &root, &entries, &x, &y, &root).unwrap(), "[[Projects/y|it]] [[y]]");
+        assert_eq!(super::relink("[[Work/x|it]] [[x]]", &root.join("Me.md"), &entries, &|path| if path == x { y.clone() } else { path.into() }, &root).unwrap(), "[[Projects/y|it]] [[y]]");
         assert_eq!(relink("[a](<../Old.md>)", &work, &work).unwrap(), "[a](<../Projects/New name.md>)");
         assert_eq!(relink("[[Older]] [x](Work/x.md)", &root, &root), None);
         // The moved note's own links still lead where they did.
@@ -796,6 +808,15 @@ mod tests {
             relink("[x](Work/x.md) ![p](pic.png) [web](https://a.b/c) [gone](missing.md) [me](Old.md)", &root, &root.join("Projects")).unwrap(),
             "[x](../Work/x.md) ![p](../pic.png) [web](https://a.b/c) [gone](missing.md) [me](New%20name.md)"
         );
+        // A whole folder moves: links into it change, those from it still work, whatever they lead to.
+        fs::write(work.join("z.md"), "").unwrap();
+        let entries = tree(&root, &Sort::Name);
+        let jobs = |path: &Path| path.strip_prefix(&work).map_or(path.to_path_buf(), |rest| root.join("Jobs").join(rest));
+        let into = super::relink("[x](Work/x.md) [[Work/x]] [[x]] [[Work/x\\|it]] [o](Old.md)", &root.join("Old.md"), &entries, &jobs, &root);
+        assert_eq!(into.unwrap(), "[x](Jobs/x.md) [[Jobs/x]] [[x]] [[Jobs/x\\|it]] [o](Old.md)");
+        let within = |text: &str| super::relink(text, &work.join("z.md"), &entries, &jobs, &root);
+        assert_eq!(within("[x](x.md) [o](../Old.md) ![p](../pic.png) [[x]]"), None);
+        assert_eq!(within("[[Work/x]]").unwrap(), "[[Jobs/x]]");
         let link = |folder: &str, path: &str| relative_link(Path::new(folder), Path::new(path));
         assert_eq!(link("/n/a", "/n/a/My note.md"), "My%20note.md");
         assert_eq!(link("/n/a", "/n/a/b/c.md"), "b/c.md");

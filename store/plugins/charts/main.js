@@ -10,7 +10,7 @@ const SHADES = [1, 0.75, 0.55, 0.4, 0.28, 0.18];
 const escape = text => String(text).replace(/[&<>"]/g, c => `&#${c.charCodeAt(0)};`);
 const label = (x, y, text, { anchor = "middle", color = ui.colors.muted, size = 12 } = {}) =>
   `<text x="${x}" y="${y}" text-anchor="${anchor}" fill="${color}" font-size="${size}" font-family="Inter">${escape(text)}</text>`;
-const short = text => (text.length > 12 ? `${text.slice(0, 11)}…` : text);
+const short = text => ([...text].length > 12 ? `${[...text].slice(0, 11).join("")}…` : text);
 
 // 1, 2 or 5 times a power of ten, for about four lines.
 const step = range => {

@@ -1,7 +1,7 @@
 {
   "id": "tasks",
   "name": "Tasks",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Collects tasks from all your notes in a tasks code block. Tick one there and it's ticked in its note.",
   "author": "Noted",
   "permissions": [

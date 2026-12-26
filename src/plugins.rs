@@ -8,6 +8,7 @@ pub mod page;
 mod tests;
 pub mod view;
 
+use crate::fonts;
 use engine::{Message, Open, Outcome, Registered, Shared};
 use futures::channel::{mpsc, oneshot};
 use gpui::{Action, App, Global, SharedString};
@@ -17,7 +18,10 @@ use std::{
     fs, io,
     ops::Range,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 use view::Drawing;
 
@@ -33,7 +37,7 @@ pub struct RunPlugin {
 const PERMISSIONS: [(&str, &str); 3] = [
     ("notes:read", "read all your notes"),
     ("notes:write", "change and create notes"),
-    ("network", "use the internet, and send what it can read there"),
+    ("network", "use the internet and your local network, and send what it can read there"),
 ];
 
 #[derive(Clone, Debug, PartialEq)]
@@ -94,6 +98,14 @@ struct Running {
     messages: std::sync::mpsc::Sender<Message>,
     offers: Registered,
     panels: Vec<Arc<Drawing>>,
+    stop: Arc<AtomicBool>,
+}
+
+impl Drop for Running {
+    /// It mustn't go on with what it was doing.
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
 }
 
 pub struct Installed {
@@ -131,6 +143,7 @@ pub struct Plugins {
     shared: Arc<Mutex<Shared>>,
     said: mpsc::UnboundedSender<Said>,
     runs: usize,
+    pub loaded: bool,
 }
 
 impl Global for Plugins {}
@@ -141,7 +154,7 @@ impl Plugins {
         let (said, heard) = mpsc::unbounded();
         let shared = Shared { drafts: drafts.to_path_buf(), ..Shared::default() };
         let folder = drafts.with_file_name("plugins");
-        (Self { folder, installed: Vec::new(), approved: BTreeMap::new(), shared: Arc::new(Mutex::new(shared)), said, runs: 0 }, heard)
+        (Self { folder, installed: Vec::new(), approved: BTreeMap::new(), shared: Arc::new(Mutex::new(shared)), said, runs: 0, loaded: false }, heard)
     }
 
     pub fn folder(&self) -> &Path {
@@ -153,8 +166,12 @@ impl Plugins {
     }
 
     /// Reads which plugins there are, and starts the ones that are on. Returns what's wrong with the others.
-    pub fn load(&mut self) -> Vec<String> {
-        self.installed.clear();
+    pub fn load(&mut self, cx: &mut App) -> Vec<String> {
+        for running in self.installed.drain(..).filter_map(|mut plugin| plugin.running.take()) {
+            running.panels.iter().for_each(|panel| panel.forget(cx));
+        }
+        self.approved.clear();
+        self.loaded = true;
         let mut wrong = Vec::new();
         match fs::read_to_string(self.folder.join("approved.json")) {
             Ok(text) => match serde_json::from_str(&text) {
@@ -167,7 +184,10 @@ impl Plugins {
         let folders = fs::read_dir(&self.folder).into_iter().flatten().flatten().map(|entry| entry.path());
         for folder in folders.filter(|path| path.join("manifest.json").is_file()) {
             match read(&folder) {
-                Ok(manifest) => self.installed.push(Installed { manifest, running: None, error: None }),
+                Ok(manifest) => {
+                    fonts::ensure(&manifest.name, cx);
+                    self.installed.push(Installed { manifest, running: None, error: None });
+                }
                 Err(error) => wrong.push(format!("Can't load the plugin in {}: {error}", folder.display())),
             }
         }
@@ -198,15 +218,17 @@ impl Plugins {
         let folder = self.folder.join(id);
         let Some(plugin) = self.get_mut(id) else { return };
         let (messages, inbox) = std::sync::mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = stop.clone();
         let (manifest, name) = (plugin.manifest.clone(), SharedString::from(id.to_string()));
         let thread = std::thread::Builder::new().name(format!("plugin {id}")).spawn(move || {
             // Once the window is gone, nobody listens.
-            engine::run(manifest, folder, shared, inbox, |outcome| {
+            engine::run(manifest, folder, shared, stopped, inbox, |outcome| {
                 said.unbounded_send(Said { plugin: name.clone(), run, outcome }).ok();
             });
         });
         (plugin.running, plugin.error) = match thread {
-            Ok(_) => (Some(Running { run, messages, offers: Registered::default(), panels: Vec::new() }), None),
+            Ok(_) => (Some(Running { run, messages, offers: Registered::default(), panels: Vec::new(), stop }), None),
             Err(error) => (None, Some(format!("can't start it: {error}"))),
         };
     }
@@ -277,6 +299,10 @@ impl Plugins {
         let Some(plugin) = self.get_mut(&said.plugin) else { return };
         let Some(running) = plugin.running.as_mut().filter(|running| running.run == said.run) else { return };
         if let Some(registered) = outcome.registered.take() {
+            let settings = registered.settings.iter().flat_map(|setting| [&setting.name, &setting.description]);
+            for name in registered.commands.iter().chain(&registered.panels).chain(settings) {
+                fonts::ensure(name, cx);
+            }
             running.offers = registered;
         }
         if let Some(panels) = outcome.panels.take() {

@@ -14,7 +14,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc::{Receiver, Sender, channel},
     },
     time::{Duration, Instant},
@@ -28,6 +28,8 @@ struct Bench {
     /// What it said when it was loaded.
     first: Outcome,
     commands: Vec<String>,
+    shared: Arc<Mutex<Shared>>,
+    stop: Arc<AtomicBool>,
 }
 
 impl Bench {
@@ -46,16 +48,18 @@ impl Bench {
             let folder_name = Path::new(name).parent().unwrap().to_string_lossy().into_owned();
             entries.push(Entry { name: crate::notes::name(&path), path, draft: false, folder: folder_name, root: folder.clone() });
         }
-        let shared = Shared { entries, folder, drafts: root.join("drafts"), open: None };
+        let shared = Arc::new(Mutex::new(Shared { entries, folder, drafts: root.join("drafts"), open: None }));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (theirs, stopped) = (shared.clone(), stop.clone());
         let ((messages, inbox), (send, heard)) = (channel(), channel());
         std::thread::spawn(move || {
-            engine::run(manifest, plugin, Arc::new(Mutex::new(shared)), inbox, |outcome| {
+            engine::run(manifest, plugin, theirs, stopped, inbox, |outcome| {
                 send.send(outcome).ok();
             });
         });
         let mut first: Outcome = heard.recv_timeout(Duration::from_secs(20)).unwrap();
         let commands = first.registered.as_mut().map(|offers| std::mem::take(&mut offers.commands)).unwrap_or_default();
-        Self { root, messages, heard, first, commands }
+        Self { root, messages, heard, first, commands, shared, stop }
     }
 
     /// Runs a plugin of the store.
@@ -236,6 +240,117 @@ fn plugins_only_do_what_they_were_allowed() {
     assert!(!bench.root.join("out.md").exists());
 }
 
+/// A call of the command `name`, by its place.
+fn command(bench: &Bench, name: &str) -> Value {
+    json!({ "kind": "command", "index": bench.commands.iter().position(|command| command == name).unwrap() })
+}
+
+#[test]
+fn an_edit_that_went_wrong_is_not_made_later() {
+    let bench = Bench::js(&[], r#"
+        this.addPanel("P", () => {
+            const bad = this.bad;
+            this.bad = false;
+            return bad ? { kind: "text", text: 1n } : ui.text("fine");
+        });
+        this.addCommand({ name: "Edit", run: editor => { this.bad = true; editor.text = "A, edited"; } });
+        this.addCommand({ name: "Throw", run: editor => { editor.text = "half"; throw new Error("no"); } });
+    "#, &[]);
+    let outcome = bench.call(command(&bench, "Edit"), "A", 0..0);
+    assert!(outcome.error.is_some() && outcome.edits.is_empty());
+    let outcome = bench.tell("open", "B");
+    assert!(outcome.error.is_none() && outcome.edits.is_empty(), "{:?}", outcome.edits);
+    let outcome = bench.call(command(&bench, "Throw"), "A", 0..0);
+    assert!(outcome.error.is_some() && outcome.edits.is_empty());
+}
+
+#[test]
+fn changes_to_the_open_note_are_from_what_the_plugin_saw() {
+    let bench = Bench::js(&["notes:read", "notes:write"], r#"
+        this.registerEvent("setting", () => this.notes.write(this.note.path, "x"));
+        this.addSetting({ key: "a", name: "A", default: 1 });
+        this.addCommand({ name: "Write", run: editor => this.notes.write(editor.path, editor.text + "!") });
+        this.addCommand({ name: "Twice", run: editor => {
+            this.notes.edit(editor.path, text => text + "1");
+            this.notes.edit(editor.path, text => text + "2");
+        } });
+        this.addCommand({ name: "Select", run: editor => { editor.selection = { from: 1.2, to: 99 }; } });
+    "#, &[("Open", "")]);
+    // The user has typed since the command began.
+    bench.shared.lock().unwrap().open = Some(bench.open("old, typed"));
+    let edit = |name: &str| {
+        let outcome = bench.call(command(&bench, name), "old", 0..0);
+        assert_eq!((outcome.error, outcome.edits.len()), (None, 1));
+        outcome.edits.into_iter().next().unwrap()
+    };
+    let write = edit("Write");
+    assert_eq!((&*write.base, write.text.as_str()), ("old", "old!"));
+    let twice = edit("Twice");
+    assert_eq!((&*twice.base, twice.text.as_str()), ("old, typed", "old, typed12"));
+    let select = edit("Select");
+    assert_eq!((select.text.as_str(), select.selection), ("old", Some(1..3)));
+    // Like the other events, this one mustn't change it.
+    let outcome = bench.set("a", json!(2));
+    assert!(outcome.error.unwrap().contains("event") && outcome.edits.is_empty());
+}
+
+#[test]
+fn half_an_emoji_does_no_harm() {
+    let bench = Bench::js(&[], r#"
+        this.addPanel("P", note => ui.text(note.text.slice(0, 1)));
+        this.addCommand({ name: "Keep", run: editor => this.saveData({ years: "of work", cut: editor.text.slice(0, 1) }) });
+        this.addCommand({ name: "Deep", run: () => { let deep = {}; for (let i = 0; i < 300; i++) deep = { deep }; this.saveData(deep); } });
+    "#, &[]);
+    let outcome = bench.call(command(&bench, "Keep"), "😀", 0..0);
+    assert_eq!((outcome.error, text(outcome.panels.unwrap()[0].json())), (None, vec!["\u{fffd}".to_string()]));
+    assert!(bench.call(command(&bench, "Deep"), "", 0..0).error.is_some());
+    assert!(fs::read_to_string(bench.root.join("plugin/data.json")).unwrap().contains("of work"));
+}
+
+#[test]
+fn what_the_user_wrote_is_kept_before_a_plugin_writes() {
+    let bench = Bench::js(&["notes:read", "notes:write"], r#"
+        const other = path => path.replace("Open", "Other");
+        this.addCommand({ name: "Write", run: editor => this.notes.write(other(editor.path), editor.text) });
+        this.addCommand({ name: "Create", run: () => this.notes.create("New") });
+    "#, &[("Open", ""), ("Other", "first")]);
+    let write = |text: &str| bench.call(command(&bench, "Write"), text, 0..0).error;
+    let kept = || {
+        let versions = crate::notes::versions(&bench.root.join("drafts"), &bench.path("Other"));
+        versions.iter().map(|(_, path)| fs::read_to_string(path).unwrap()).collect::<Vec<_>>()
+    };
+    assert_eq!((write("1"), write("2")), (None, None));
+    assert_eq!(kept(), ["first"]);
+    fs::write(bench.path("Other"), "by the user").unwrap();
+    assert_eq!(write("3"), None);
+    assert_eq!(kept(), ["by the user", "first"]);
+    // One that's gone doesn't come back.
+    fs::remove_file(bench.path("Other")).unwrap();
+    assert!(write("4").is_some() && !bench.path("Other").exists());
+    // Without a folder there is no place for a new one.
+    bench.shared.lock().unwrap().folder = PathBuf::new();
+    assert!(bench.call(command(&bench, "Create"), "", 0..0).error.unwrap().contains("folder"));
+}
+
+#[test]
+fn a_plugin_that_is_turned_off_stops_at_once() {
+    let bench = Bench::js(&["notes:read"], r#"this.addCommand({ name: "Loop", run: () => { for (;;) try { this.notes.list(); } catch {} } });"#, &[]);
+    bench.messages.send(Message::Call { call: command(&bench, "Loop"), note: bench.open(""), selection: 0..0 }).unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    bench.stop.store(true, Ordering::Relaxed);
+    let start = Instant::now();
+    assert!(bench.hear().error.is_some());
+    assert!(start.elapsed() < Duration::from_secs(2), "{:?}", start.elapsed());
+}
+
+#[test]
+fn a_drawing_can_not_be_async() {
+    let bench = Bench::js(&["notes:write"], r#"this.registerCodeBlock("x", async () => { await 0; this.notes.create("New"); });"#, &[]);
+    let drawn = bench.draw("x", "").unwrap();
+    assert!(text(drawn.json())[0].contains("async"));
+    assert!(!bench.tell("change", "").wrote && !bench.path("New").exists());
+}
+
 #[test]
 fn data_and_settings_survive_a_restart() {
     let source = r#"
@@ -280,6 +395,11 @@ fn statistics() {
         ["Words", "5", "Characters", "35", "Reading time", "< 1 min", "Tasks done", "2 of 3", "495 words to go"]
     );
     assert_eq!(panel(bench.set("goal", json!(0))).len(), 8);
+    assert_eq!(panel(bench.tell("change", "---\n---\none two\n---\nthree"))[1], "3");
+    // Slow patterns took more than their second for these.
+    for text in ["─".repeat(20_000), "\n".repeat(30_000)] {
+        assert_eq!(bench.tell("change", &text).error, None);
+    }
 }
 
 #[test]
@@ -303,12 +423,12 @@ fn calendar_opens_and_creates_daily_notes() {
 
 #[test]
 fn tasks_are_listed_and_ticked_in_their_note() {
-    let bench = Bench::store("tasks", &[("Open", ""), ("Work", "# Work\n- [ ] Call Ann\n- [x] Done\n  * [ ] Write"), ("Home", "1. [ ] Clean\n- [ ] ")]);
+    let bench = Bench::store("tasks", &[("Open", ""), ("Work", "# Work\n- [ ] Call Ann\n- [x] Done\n  * [ ] Write"), ("Home", "1. [ ] Clean\n- [ ] "), ("Marks", "- [ ] Explain [x]")]);
     let drawn = bench.draw("tasks", "").unwrap();
-    assert_eq!(text(drawn.json()), ["Work", "Call Ann", "Write", "Home", "Clean"]);
+    assert_eq!(text(drawn.json()), ["Work", "Call Ann", "Write", "Home", "Clean", "Marks", "Explain [x]"]);
     assert_eq!(text(bench.draw("tasks", "done").unwrap().json()), ["Work", "Done"]);
     assert_eq!(text(bench.draw("tasks", "all\nhome").unwrap().json()), ["Home", "Clean"]);
-    assert_eq!(text(bench.draw("tasks", "limit 1").unwrap().json()), ["Work", "Call Ann", "and 2 more"]);
+    assert_eq!(text(bench.draw("tasks", "limit 1").unwrap().json()), ["Work", "Call Ann", "and 3 more"]);
     let drawn = bench.draw("tasks", "").unwrap();
     // The note changed since: the task is one line further down.
     fs::write(bench.path("Work"), "# Work\n\n- [ ] Call Ann\n- [x] Done").unwrap();
@@ -406,4 +526,8 @@ fn link_titles_fetches_pages() {
     let text = format!("|See {url}/page. Not [x]({url}/page), `{url}/page` or {url}/gone");
     let expected = format!("See [A & B – ü]({url}/page). Not [x]({url}/page), `{url}/page` or {url}/gone|");
     assert_eq!(bench.run("Add titles to the selected links, or to all", &text), expected);
+    // None of these is a bare link.
+    let page = format!("{url}/page");
+    let text = format!("|---\nurl: {page}\n---\n[{page}]({page})\n\n[1]: {page}\n\n~~~\n{page}\n~~~\n\n    {page}\n\n```\n{page}\n");
+    assert_eq!(bench.run("Add titles to the selected links, or to all", &text), text);
 }

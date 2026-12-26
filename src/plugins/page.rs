@@ -58,6 +58,12 @@ fn list() -> Result<Vec<Manifest>, String> {
     Ok(json["plugins"].as_array().ok_or("the store's answer has no plugins")?.iter().filter_map(|json| Manifest::parse(json).ok()).collect())
 }
 
+/// Whether version `a` comes after `b`, as 1.10.0 does after 1.9.2.
+fn newer(a: &str, b: &str) -> bool {
+    let parts = |version: &str| version.split('.').map(|part| part.parse::<u32>().unwrap_or(0)).collect::<Vec<_>>();
+    parts(a) > parts(b)
+}
+
 /// Downloads a plugin, which must be the one that was `shown`: nobody agreed to other permissions.
 fn download(shown: &Manifest) -> Result<(Manifest, String), String> {
     let json = get(&format!("/api/plugins/{}", shown.id))?;
@@ -134,11 +140,15 @@ impl Page {
         cx.spawn(async move |this, cx| {
             let name = plugin.name.clone();
             let downloaded = cx.background_spawn(async move { download(&plugin) }).await;
+            // Also if the page was left in the meantime: the user agreed.
+            let installed = downloaded.and_then(|(manifest, source)| {
+                let installed = cx.update_global::<Plugins, _>(|plugins, cx| plugins.install(manifest, &source, cx));
+                installed.map_err(|error| error.to_string())?.map_err(|error| error.to_string())
+            });
             this.update(cx, |this, cx| {
                 this.busy = None;
-                match downloaded {
-                    Ok((manifest, source)) => this.change(cx, |plugins, cx| plugins.install(manifest, &source, cx)),
-                    Err(error) => cx.emit(PageEvent::Failed(format!("Can't install “{name}”: {error}"))),
+                if let Err(error) = installed {
+                    cx.emit(PageEvent::Failed(format!("Can't install “{name}”: {error}")));
                 }
                 cx.notify();
             })
@@ -200,7 +210,7 @@ impl Page {
         for plugin in &plugins.installed {
             let (manifest, on) = (plugin.manifest.clone(), plugin.is_on());
             let newer = match &self.store {
-                Store::Listed(listed) => listed.iter().find(|other| other.id == manifest.id && other.version != manifest.version),
+                Store::Listed(listed) => listed.iter().find(|other| other.id == manifest.id && newer(&other.version, &manifest.version)),
                 _ => None,
             };
             let mut controls = Vec::new();

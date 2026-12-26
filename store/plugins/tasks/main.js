@@ -32,7 +32,9 @@ export default class extends Plugin {
       else words.push(line);
     }
     const found = [];
-    for (const line of ["[ ]", "[x]"].flatMap(mark => this.notes.search(mark))) {
+    // A task that has both marks in it is found twice.
+    const lines = new Map(["[ ]", "[x]"].flatMap(mark => this.notes.search(mark)).map(line => [`${line.path}:${line.line}`, line]));
+    for (const line of lines.values()) {
       const task = TASK.exec(line.text);
       if (!task || !task[4].trim()) continue;
       const done = task[2] !== " ";

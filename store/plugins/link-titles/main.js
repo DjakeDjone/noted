@@ -1,4 +1,6 @@
-const URL = /(?<![(<\]"'\w])https?:\/\/[^\s<>"'`]+/g;
+const URL = /(?<![(<[\]"'\w])https?:\/\/[^\s<>"'`[\]]+/g;
+// Front matter, code, and what references lead to: these stay as they are.
+const KEPT = /((?<![\s\S])---\n[\s\S]*?\n(?:---|\.\.\.)(?![^\n])|^ *(`{3,}|~{3,})[\s\S]*?(?:^ *\2[`~]* *$|(?![\s\S]))|`[^`\n]*`|^(?: {4}|\t).*|^ *\[[^\]\n]+\]:.*)/gm;
 const ENTITIES = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", nbsp: " ", ndash: "–", mdash: "—", hellip: "…", rsquo: "’", lsquo: "‘", rdquo: "”", ldquo: "“", auml: "ä", ouml: "ö", uuml: "ü", Auml: "Ä", Ouml: "Ö", Uuml: "Ü", szlig: "ß" };
 const decode = text => text.replace(/&(#x?[\da-f]+|\w+);/gi, (all, name) => {
   if (name[0] !== "#") return ENTITIES[name] ?? all;
@@ -39,9 +41,10 @@ export default class extends Plugin {
       found++;
       return `[${title}](${url.replace(/\(/g, "%28").replace(/\)/g, "%29")})${match.slice(url.length)}`;
     };
-    // Every second part is code, which stays as it is.
-    const parts = editor.text.slice(from, to).split(/(```[\s\S]*?```|`[^`\n]*`)/);
-    const text = parts.map((part, ix) => (ix % 2 ? part : part.replace(URL, titled))).join("");
+    // Looked for in the whole note, as a selection may begin inside one.
+    const kept = [...editor.text.matchAll(KEPT)].map(match => [match.index, match.index + match[0].length]);
+    const text = editor.text.slice(from, to).replace(URL, (match, at) =>
+      kept.some(([start, end]) => start <= from + at && from + at < end) ? match : titled(match));
     if (found > 0) editor.replaceRange(text, from, to);
     this.notice(found + failed === 0 ? "No bare links here" : `${found} links titled${failed ? `, ${failed} pages had no title` : ""}`);
   }

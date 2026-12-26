@@ -1,7 +1,7 @@
 {
   "id": "statistics",
   "name": "Statistics",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "A panel with the note's words, characters and reading time, and how far you are to a word goal.",
   "author": "Noted",
   "permissions": []

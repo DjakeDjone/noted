@@ -2,9 +2,9 @@ export default class extends Plugin {
   onload() {
     this.addSetting({ key: "goal", name: "Word goal", description: "0 hides the goal", default: 500 });
     this.addPanel("Statistics", note => {
-      const text = note.text.replace(/^---\n[\s\S]*?\n(---|\.\.\.)(\n|$)/, "");
-      const words = (text.replace(/^\s*(?:[-*+]|\d+[.)])\s+(?:\[[ xX]\]\s+)?/gm, "").match(/\S*[\p{L}\p{N}]\S*/gu) ?? []).length;
-      const tasks = text.match(/^\s*(?:[-*+]|\d+[.)])\s+\[[ xX]\]/gm) ?? [];
+      const text = note.text.replace(/^---\n(?:[\s\S]*?\n)??(---|\.\.\.)(\n|$)/, "");
+      const words = text.replace(/^[ \t]*(?:[-*+]|\d+[.)])[ \t]+(?:\[[ xX]\][ \t]+)?/gm, "").split(/\s+/).filter(word => /[\p{L}\p{N}]/u.test(word)).length;
+      const tasks = text.match(/^[ \t]*(?:[-*+]|\d+[.)])[ \t]+\[[ xX]\]/gm) ?? [];
       const done = tasks.filter(task => !task.endsWith("[ ]")).length;
       const goal = this.settings.goal;
       const line = (name, value) => [ui.text(name, { muted: true }), ui.text(value)];

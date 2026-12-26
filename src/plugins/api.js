@@ -1,8 +1,10 @@
 // What plugins see: the `Plugin` class and `ui`. Runs in each plugin's engine before the plugin does.
 // src/plugins/engine.rs calls the object this returns, and passes text in and out as JSON.
 (host => {
+  // Half an emoji, as slicing text can leave, isn't text Noted could read.
+  const stringify = value => JSON.stringify(value, (_, value) => (typeof value === "string" ? value.toWellFormed() : value));
   const call = (name, ...args) => {
-    const { ok, error } = JSON.parse(host(name, JSON.stringify(args)));
+    const { ok, error } = JSON.parse(host(name, stringify(args)));
     if (error !== undefined) throw new Error(error);
     return ok;
   };
@@ -12,7 +14,7 @@
   };
 
   const commands = [], events = {}, blocks = {}, panels = [], settings = [], highlighters = [];
-  let stored = {}, note = null, editor = null, answer = null, drawing = null, id = 0;
+  let stored = {}, note = null, editor = null, selected = null, answer = null, drawing = null, id = 0;
   // Collected while the plugin runs, and sent to Noted in one piece at the end.
   let out = {}, registered = false, redraw = false;
   // What a click runs, by view and then by id. Ids are never reused, so a click on an outdated view does nothing.
@@ -141,10 +143,12 @@
       fail(error);
     }
   };
+  // `drawing` stays set until the next message, so that nothing a drawing left behind can change notes.
   const draw = (view, f, ...args) => {
     drawing = new Map();
     try {
       const drawn = node(f.apply(plugin, args));
+      if (drawn instanceof Promise) throw new Error("A drawing can't be async; the API never waits anyway");
       clicks.delete(view);
       clicks.set(view, drawing);
       // Blocks that were edited or deleted since.
@@ -152,20 +156,23 @@
       return drawn;
     } catch (error) {
       return { kind: "text", text: `${error?.message ?? error}`, error: true };
-    } finally {
-      drawing = null;
     }
   };
 
   const start = message => {
+    // Whatever a message that failed or took too long has left mustn't go to the note that's open now.
+    [out, editor, drawing] = [{}, null, null];
     if (message.note) note = message.note;
-    if (message.selection) editor = new Editor(note, message.selection);
+    if (message.selection) {
+      editor = new Editor(note, message.selection);
+      selected = { ...editor.selection };
+    }
     if (message.colors) Object.assign(ui.colors, message.colors);
   };
 
   globalThis.Plugin = Plugin;
   globalThis.ui = ui;
-  globalThis.console = { log: (...args) => host("log", JSON.stringify([args.map(String).join(" ")])) };
+  globalThis.console = { log: (...args) => host("log", stringify([args.map(String).join(" ")])) };
 
   return {
     load(PluginClass, json) {
@@ -217,12 +224,15 @@
       const message = JSON.parse(json);
       start(message);
       const f = blocks[message.language];
-      return JSON.stringify(f ? draw(message.view, f, message.source) : null);
+      return stringify(f ? draw(message.view, f, message.source) : null);
     },
     finish() {
-      if (editor && (editor.text !== note.text)) {
-        out.edit = { text: String(editor.text), from: editor.selection.from, to: editor.selection.to };
-        note = { ...note, text: String(editor.text) };
+      if (editor && !out.error) {
+        const text = String(editor.text);
+        const at = offset => Math.min(Math.max(Math.round(offset) || 0, 0), text.length);
+        const [from, to] = [at(editor.selection?.from), at(editor.selection?.to)];
+        if (text !== note.text || from !== selected.from || to !== selected.to) out.edit = { text, from, to };
+        note = { ...note, text };
       }
       editor = null;
       if (registered) {
@@ -243,7 +253,7 @@
           }
         }
       }
-      const json = JSON.stringify(out);
+      const json = stringify(out);
       [out, registered, redraw] = [{}, false, false];
       return json;
     },

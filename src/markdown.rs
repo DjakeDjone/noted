@@ -426,7 +426,10 @@ impl Builder<'_> {
                     image: src.as_bytes()[range.start] == b'!',
                     range,
                     child: None,
-                    target: dest_url.into_string(),
+                    target: match link_type {
+                        LinkType::WikiLink { .. } => wiki_target(&dest_url).to_string(),
+                        _ => dest_url.into_string(),
+                    },
                     wiki: matches!(link_type, LinkType::WikiLink { .. }),
                 }),
                 Event::End(TagEnd::Link | TagEnd::Image) => {
@@ -639,7 +642,8 @@ impl Builder<'_> {
         let closed = last > first && bar >= 3;
         if closed {
             self.hide(closing.start + text.len() - bar..closing.end, reveal, "");
-            let plugin = self.doc.languages.iter().any(|language| language == lang);
+            // Front matter comes here too, as yaml.
+            let plugin = fence != '-' && self.doc.languages.iter().any(|language| language == lang);
             if lang == "mermaid" || plugin {
                 let body = self.src[self.doc.lines[first].end + 1..closing.start].trim_end();
                 if plugin || !body.trim().is_empty() {
@@ -1067,11 +1071,18 @@ pub fn front_matter(src: &str) -> Option<(Range<usize>, Vec<Property>)> {
                 None if value.is_empty() => Vec::new(),
                 None => vec![unquote(value)],
             };
-            properties.push(Property { key: key.trim().to_string(), values, range: at..end });
+            // From the key: there can be other spaces than the ones above before it.
+            let start = at + line.len() - line.trim_start().len();
+            properties.push(Property { key: key.trim().to_string(), values, range: start..end });
         }
         at = end + 1;
     }
     None
+}
+
+/// Where `[[note\|shown]]` leads: in a table, the bar has to be escaped.
+pub fn wiki_target(target: &str) -> &str {
+    target.strip_suffix('\\').unwrap_or(target)
 }
 
 fn leading(text: &str, c: char) -> usize {

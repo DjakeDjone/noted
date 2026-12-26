@@ -647,7 +647,9 @@ impl Editor {
         if self.text != base {
             return false;
         }
-        self.reload(text, cx);
+        if text != base {
+            self.reload(text, cx);
+        }
         if let Some(selection) = selection {
             self.select(self.clamp(selection.start.min(self.text.len())), self.clamp(selection.end.min(self.text.len())), cx);
         }
@@ -689,6 +691,8 @@ impl Editor {
 
     /// Replaces the text with a newer version from disk as one undo step, keeping the view in place.
     pub fn reload(&mut self, text: String, cx: &mut Context<Self>) {
+        // These hold places in the old text.
+        (self.drag, self.resize, self.shaking, self.marked) = (None, None, None, None);
         let old = &self.text;
         let prefix = old.floor_char_boundary(old.bytes().zip(text.bytes()).take_while(|(a, b)| a == b).count());
         let same_end = old.bytes().rev().zip(text.bytes().rev()).take_while(|(a, b)| a == b).count();
@@ -1205,7 +1209,13 @@ impl Editor {
                 let to = if ix < first { ix } else if ix >= last { ix - (last - first) + added } else { return None };
                 self.doc.lines.get(to)?.diagram.as_ref().map(|_| to)
             };
-            self.diagrams = self.diagrams.drain().filter_map(|(ix, drawn)| Some((moved(ix)?, drawn))).collect();
+            for (ix, drawn) in std::mem::take(&mut self.diagrams) {
+                match (moved(ix), drawn) {
+                    (Some(to), drawn) => _ = self.diagrams.insert(to, drawn),
+                    (None, Drawn::Plugin(_, drawing)) => drawing.forget(cx),
+                    (None, _) => {}
+                }
+            }
             self.blocks = self.blocks.drain().filter_map(|(ix, block)| Some((moved(ix)?, block))).collect();
             self.shakes = self.shakes.drain().filter_map(|(ix, shake)| Some((moved(ix)?, shake))).collect();
         }
@@ -1810,6 +1820,10 @@ impl Editor {
         let (row, column) = (at.0.min(table.rows.len() - 1), at.1.min(table.columns() - 1));
         let (text, starts) = table.write();
         let caret = range.start + starts[row][column] + table.rows[row][column].len();
+        // Moving between cells isn't a change to undo.
+        if self.text[range.clone()] == text {
+            return self.select(caret, caret, cx);
+        }
         self.step(range, &text, (caret, caret), cx);
     }
 
@@ -1837,13 +1851,17 @@ impl Editor {
 
     /// Starts a table of two columns below the caret's line, with the first heading selected.
     fn insert_table(&mut self, _: &InsertTable, _: &mut Window, cx: &mut Context<Self>) {
-        let line = &self.doc.lines[self.doc.line_at(self.head)];
+        // Below the table if the caret is in one: inside, its rows would become the new one's.
+        let last = self.table_at_caret().map_or(self.doc.line_at(self.head), |lines| lines.end - 1);
+        let line = &self.doc.lines[last];
         let empty = self.text[line.start..line.end].trim().is_empty();
+        let after = self.doc.lines.get(last + 1).is_some_and(|next| !self.text[next.start..next.end].trim().is_empty());
+        let after = if after { "\n" } else { "" };
         let at = if empty { line.start..line.end } else { line.end..line.end };
         let before = if empty { "" } else { "\n\n" };
         let (text, starts) = table::parse(&["| Column 1 | Column 2 |", "|-|-|", "| | |"]).write();
         let start = at.start + before.len() + starts[0][0];
-        self.step(at, &format!("{before}{text}"), (start, start + "Column 1".len()), cx);
+        self.step(at, &format!("{before}{text}{after}"), (start, start + "Column 1".len()), cx);
     }
 
     fn format(&mut self, format: &Format, _: &mut Window, cx: &mut Context<Self>) {
@@ -2698,7 +2716,12 @@ impl Editor {
                 cx.background_executor().timer(delay).await;
             }
             let asked = cx.update(|cx| cx.try_global::<Plugins>()?.draw(&wanted, drawn, id.to_string()));
-            let Ok(Some((plugin, mut reply))) = asked else { return };
+            let Ok(asked) = asked else { return };
+            let Some((plugin, mut reply)) = asked else {
+                let drawing = Arc::new(view::message("The plugin for this block isn't running", true));
+                this.update(cx, |this, cx| this.show_block(id, wanted.to_string().into(), drawing, cx)).ok();
+                return;
+            };
             let mut patience = cx.background_executor().timer(BLOCK_PATIENCE).fuse();
             let answer = futures::select_biased! {
                 answer = reply => answer,
@@ -3044,8 +3067,8 @@ impl Editor {
             })
             .collect();
         let highlighted: Vec<_> = self.highlights.values().flat_map(|found| {
-            let first = found.partition_point(|(range, _)| range.end < line.start);
-            found[first..].iter().take_while(|(range, _)| range.start < line.end).filter(|(range, _)| range.end > line.start)
+            // By start; the ends aren't in order when they overlap.
+            found.iter().take_while(|(range, _)| range.start < line.end).filter(|(range, _)| range.end > line.start)
         }).flat_map(|(range, style)| {
             let shown = shaped.display.to_display(range.start.max(line.start))..shaped.display.to_display(range.end.min(line.end));
             shaped.rects(shown).into_iter().map(|rect| (rect, *style))
@@ -4423,6 +4446,32 @@ mod tests {
         assert_eq!(run(cx, table, Box::new(EditTable(TableChange::DeleteRow))), "| a   | b   |\n| --- | --- |");
         assert_eq!(run(cx, table, Box::new(EditTable(TableChange::AddRow))), "| a   | b   |\n| --- | --- |\n| c   | d   |\n|     |     |");
         assert_eq!(run(cx, "Intro^", Box::new(InsertTable)), "Intro\n\n| Column 1 | Column 2 |\n| -------- | -------- |\n|          |          |");
+        // The lines and the table below aren't made part of the new one.
+        let new = "| Column 1 | Column 2 |\n| -------- | -------- |\n|          |          |";
+        assert_eq!(run(cx, "a^\nb", Box::new(InsertTable)), format!("a\n\n{new}\n\nb"));
+        assert_eq!(run(cx, "| a^ |\n|-|\n| b |\n\nc", Box::new(InsertTable)), format!("| a |\n|-|\n| b |\n\n{new}\n\nc"));
+    }
+
+    #[gpui::test]
+    fn moving_through_a_table_is_nothing_to_undo(cx: &mut TestAppContext) {
+        let (editor, cx) = open(cx, "| a   | b   |\n| --- | --- |\n| c   | d   |");
+        editor.update(cx, |editor, cx| editor.select(3, 3, cx));
+        cx.run_until_parked();
+        cx.simulate_keystrokes("tab tab");
+        editor.read_with(cx, |editor, _| assert!(editor.undo.is_empty()));
+    }
+
+    #[gpui::test]
+    fn new_text_from_elsewhere_ends_what_was_going_on(cx: &mut TestAppContext) {
+        let (editor, cx) = open(cx, "a long line of text");
+        editor.update_in(cx, |editor, window, cx| {
+            editor.select(19, 19, cx);
+            // As an input method does while a word is being composed.
+            editor.replace_and_mark_text_in_range(None, "ni", None, window, cx);
+            assert!(editor.apply("a long line of textni", "a".into(), None, cx));
+            editor.replace_text_in_range(None, "b", window, cx);
+            assert_eq!(editor.text, "ab");
+        });
     }
 
     #[gpui::test]

@@ -16,25 +16,33 @@ use rquickjs::{Context, Ctx, Function, Module, Object, Runtime, Value as Js};
 use serde_json::{Value, json};
 use std::{
     cell::{Cell, RefCell},
-    collections::VecDeque,
+    collections::{HashMap, VecDeque, hash_map::DefaultHasher},
     fs,
-    io::{self, Write},
+    hash::{Hash, Hasher},
+    io::{self, Read, Write},
     ops::Range,
     path::{Component, Path, PathBuf},
     process::{Command, Stdio},
     rc::Rc,
-    sync::{Arc, Mutex, PoisonError, mpsc::Receiver},
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicBool, Ordering},
+        mpsc::Receiver,
+    },
     time::{Duration, Instant},
 };
 
 const API: &str = include_str!("api.js");
 /// How long a plugin may compute. Waiting for a file or the network doesn't count.
+// shortcut: a few built-in loops, as in `[].join.call({ length: 1e15 })`, never check the time and keep a core busy
+// until Noted quits; run plugins as processes if that ever matters.
 const COMMAND_LIMIT: Duration = Duration::from_secs(5);
 const EVENT_LIMIT: Duration = Duration::from_secs(1);
 /// A plugin that overruns this often is stopped.
 const STRIKES: u32 = 3;
 const MEMORY: usize = 64 * 1024 * 1024;
 const DATA_LIMIT: usize = 5 * 1024 * 1024;
+const PAGE_LIMIT: u64 = 5 * 1024 * 1024;
 const MAX_FOUND: usize = 2000;
 const MAX_HIGHLIGHTS: usize = 5000;
 const MAX_REGISTERED: usize = 200;
@@ -136,10 +144,16 @@ struct Host {
     /// Whether the plugin runs for an event, which mustn't change the open note: that would set off the next event.
     event: Cell<bool>,
     edits: RefCell<Vec<Edit>>,
+    /// The open note as the plugin last saw it: what it writes was made from this.
+    seen: RefCell<Option<Open>>,
+    /// A hash of what it last wrote to each note, to tell the user's work from its own.
+    written: RefCell<HashMap<PathBuf, u64>>,
+    /// Set once it was turned off.
+    stop: Arc<AtomicBool>,
 }
 
-/// Runs until every sender of `messages` is gone. `folder` is the plugin's own.
-pub fn run(manifest: Manifest, folder: PathBuf, shared: Arc<Mutex<Shared>>, messages: Receiver<Message>, send: impl Fn(Outcome)) {
+/// Runs until every sender of `messages` is gone or `stop` is set. `folder` is the plugin's own.
+pub fn run(manifest: Manifest, folder: PathBuf, shared: Arc<Mutex<Shared>>, stop: Arc<AtomicBool>, messages: Receiver<Message>, send: impl Fn(Outcome)) {
     let host = Rc::new(Host {
         manifest,
         folder,
@@ -149,6 +163,9 @@ pub fn run(manifest: Manifest, folder: PathBuf, shared: Arc<Mutex<Shared>>, mess
         wrote: Cell::new(false),
         event: Cell::new(false),
         edits: RefCell::default(),
+        seen: RefCell::default(),
+        written: RefCell::default(),
+        stop,
     });
     if let Err(error) = serve(&host, messages, &send) {
         send(Outcome { error: Some(error), stopped: true, ..Outcome::default() });
@@ -168,7 +185,7 @@ fn serve(host: &Rc<Host>, messages: Receiver<Message>, send: &impl Fn(Outcome)) 
     runtime.set_interrupt_handler(Some(Box::new({
         let host = host.clone();
         move || {
-            let over = Instant::now() > host.deadline.get();
+            let over = host.stopped() || Instant::now() > host.deadline.get();
             host.overran.set(host.overran.get() || over);
             over
         }
@@ -180,8 +197,8 @@ fn serve(host: &Rc<Host>, messages: Receiver<Message>, send: &impl Fn(Outcome)) 
             let called = host.clone();
             let call = Function::new(ctx.clone(), move |name: String, args: String| {
                 let start = Instant::now();
-                let args = serde_json::from_str(&args).unwrap_or(Value::Null);
-                let result = match called.call(&name, &args) {
+                let args = serde_json::from_str(&args).map_err(|error| format!("{name} can't take that: {error}"));
+                let result = match args.and_then(|args: Value| called.call(&name, &args)) {
                     Ok(ok) => json!({ "ok": ok }),
                     Err(error) => json!({ "error": error }),
                 };
@@ -218,6 +235,9 @@ fn serve(host: &Rc<Host>, messages: Receiver<Message>, send: &impl Fn(Outcome)) 
             }
             waiting.extend(messages.try_iter());
             let Some(message) = waiting.pop_front() else { continue };
+            if host.stopped() {
+                return Ok(());
+            }
             host.overran.set(false);
             match message {
                 Message::Block { language, source, view, reply } => {
@@ -244,6 +264,10 @@ fn serve(host: &Rc<Host>, messages: Receiver<Message>, send: &impl Fn(Outcome)) 
 impl Host {
     fn shared(&self) -> std::sync::MutexGuard<'_, Shared> {
         self.shared.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn stopped(&self) -> bool {
+        self.stop.load(Ordering::Relaxed)
     }
 
     /// Runs `f` and the promises it leaves, for at most `limit`.
@@ -274,7 +298,9 @@ impl Host {
                 json["selection"] = json!([utf16(&note.text, range.start), utf16(&note.text, range.end)]);
             }
         }
-        self.event.set(json["kind"] == "note");
+        self.event.set(json["kind"] == "note" || json["kind"] == "setting");
+        self.edits.borrow_mut().clear();
+        *self.seen.borrow_mut() = note.as_ref().map(|(note, _)| note.clone());
         let json = json.to_string();
         let handled = self.limited(ctx, limit, || api.get::<_, Function>("handle")?.call::<_, ()>((json,)));
         // Also after an error, so that nothing of it is left for the next message.
@@ -298,7 +324,10 @@ impl Host {
             Ok(json) => json,
             Err(error) => return Ok(Outcome { error: Some(error), wrote: self.wrote.take(), ..Outcome::default() }),
         };
-        let json: Value = serde_json::from_str(&json).map_err(|error| error.to_string())?;
+        let json: Value = match serde_json::from_str(&json) {
+            Ok(json) => json,
+            Err(error) => return Ok(Outcome { error: Some(error.to_string()), wrote: self.wrote.take(), ..Outcome::default() }),
+        };
         let string = |value: &Value| value.as_str().map(str::to_string);
         let mut outcome = Outcome {
             registered: json.get("registered").map(registered),
@@ -313,7 +342,10 @@ impl Host {
         if let Some(open) = json.get("open")
             && let Some(path) = string(&open["path"])
         {
-            match self.note(&path) {
+            // Any plugin sees the open note, so opening another shows it that one.
+            let own = self.shared().open.as_ref().is_some_and(|open| open.path == Path::new(&path));
+            let may = if own { Ok(()) } else { self.may("notes:read").or_else(|_| self.may("notes:write")) };
+            match may.and_then(|()| self.note(&path)) {
                 Ok(path) => outcome.open = Some((path, open["line"].as_u64().map(|line| line as usize))),
                 Err(error) => outcome.error = Some(error),
             }
@@ -358,22 +390,37 @@ impl Host {
         listed.then(|| path.into()).ok_or_else(|| format!("there is no note {path}"))
     }
 
+    /// The open note's text, if that's the one at `path`, with what the plugin already changed in it. `read` is
+    /// whether it asked for this note: with others it may still write what it made from an earlier text.
+    fn open_text(&self, path: &Path, read: bool) -> Option<String> {
+        let open = self.shared().open.clone().filter(|open| open.path == path)?;
+        if let Some(edit) = self.edits.borrow().iter().find(|edit| edit.path == path) {
+            return Some(edit.text.clone());
+        }
+        let text = open.text.to_string();
+        let mut seen = self.seen.borrow_mut();
+        if read || seen.as_ref().is_none_or(|seen| seen.path != path) {
+            *seen = Some(open);
+        }
+        Some(text)
+    }
+
     /// The notes' texts, the open one as it is in the editor.
     fn texts(&self) -> Vec<(Entry, String)> {
-        let (entries, open) = {
-            let shared = self.shared();
-            (shared.entries.clone(), shared.open.clone())
-        };
+        let entries = self.shared().entries.clone();
         entries.into_iter().filter_map(|entry| {
-            let text = match &open {
-                Some(open) if open.path == entry.path => open.text.to_string(),
-                _ => Note::new(entry.path.clone()).read().ok()??,
+            let text = match self.open_text(&entry.path, false) {
+                Some(text) => text,
+                None => Note::new(entry.path.clone()).read().ok()??,
             };
             Some((entry, text))
         }).collect()
     }
 
     fn call(&self, name: &str, args: &Value) -> Result<Value, String> {
+        if self.stopped() {
+            return Err("it was turned off".into());
+        }
         let text = |ix: usize| args[ix].as_str().ok_or_else(|| format!("{name} needs text"));
         match name {
             "log" => {
@@ -402,8 +449,8 @@ impl Host {
             "read" => {
                 self.may("notes:read")?;
                 let path = self.note(text(0)?)?;
-                if let Some(open) = self.shared().open.as_ref().filter(|open| open.path == path) {
-                    return Ok(json!(&*open.text));
+                if let Some(text) = self.open_text(&path, true) {
+                    return Ok(json!(text));
                 }
                 let read = Note::new(path).read().map_err(|error| format!("can't read the note: {error}"))?;
                 Ok(json!(read.unwrap_or_default()))
@@ -447,18 +494,35 @@ impl Host {
                     if self.event.get() {
                         return Err("an event can't change the open note, use a command".into());
                     }
-                    self.edits.borrow_mut().push(Edit { path, base: open.text, text: new.into(), selection: None });
+                    let mut edits = self.edits.borrow_mut();
+                    if let Some(edit) = edits.iter_mut().find(|edit| edit.path == path) {
+                        edit.text = new.into();
+                        return Ok(Value::Null);
+                    }
+                    // Not the text of now: the user may have typed since the plugin read it, and mustn't lose that.
+                    let base = self.seen.borrow().as_ref().filter(|seen| seen.path == path).map_or(open.text, |seen| seen.text.clone());
+                    edits.push(Edit { path, base, text: new.into(), selection: None });
                     return Ok(Value::Null);
                 }
                 let drafts = self.shared().drafts.clone();
                 let mut note = Note::new(path);
+                let hash = |text: &str| {
+                    let mut hasher = DefaultHasher::new();
+                    text.hash(&mut hasher);
+                    hasher.finish()
+                };
                 let written = note.read().and_then(|old| {
-                    if let Some(old) = old.filter(|old| old != new) {
-                        notes::keep_version(&drafts, &note.path, &old, false)?;
+                    // Writing would bring back a note that was deleted or renamed.
+                    let old = old.ok_or(io::ErrorKind::NotFound)?;
+                    if old != new {
+                        // Always kept, unless it's only what this plugin wrote before.
+                        let own = self.written.borrow().get(&note.path) == Some(&hash(&old));
+                        notes::keep_version(&drafts, &note.path, &old, !own)?;
                     }
                     note.write(new)
                 });
                 written.map_err(|error| format!("can't change the note: {error}"))?;
+                self.written.borrow_mut().insert(note.path, hash(new));
                 self.wrote.set(true);
                 Ok(Value::Null)
             }
@@ -485,6 +549,9 @@ impl Host {
             return Err(format!("can't create “{name}”: use a name, or folder/name"));
         };
         let root = self.shared().folder.clone();
+        if root.as_os_str().is_empty() {
+            return Err("new notes need a folder: add one to the sidebar first".into());
+        }
         let subfolder = Path::new(name).parent().unwrap_or(Path::new(""));
         let path = root.join(subfolder).join(notes::file_name(&last.to_string_lossy()));
         let created = fs::create_dir_all(root.join(subfolder)).and_then(|()| {
@@ -580,11 +647,21 @@ pub fn curl(url: &str, method: &str, headers: &[String], body: Option<&str>) -> 
         // curl reads all of it before it answers. If it gave up already, its error says why.
         stdin.write_all(body.unwrap_or_default().as_bytes()).ok();
     }
+    // Older versions of curl don't stop at --max-filesize if the server didn't say the size.
+    let mut page = Vec::new();
+    if let Some(stdout) = child.stdout.take() {
+        stdout.take(PAGE_LIMIT + 100).read_to_end(&mut page)?;
+    }
+    if page.len() as u64 >= PAGE_LIMIT + 100 {
+        child.kill().ok();
+        child.wait()?;
+        return Err(io::Error::other("the page is larger than 5 MB"));
+    }
     let output = child.wait_with_output()?;
     if !output.status.success() {
         return Err(io::Error::other(String::from_utf8_lossy(&output.stderr).trim().to_string()));
     }
-    let text = String::from_utf8_lossy(&output.stdout);
+    let text = String::from_utf8_lossy(&page);
     let (text, status) = text.rsplit_once('\n').unwrap_or_default();
     Ok((status.parse().unwrap_or(0), text.to_string()))
 }

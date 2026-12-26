@@ -46,7 +46,7 @@ type Plugin struct {
 var permissions = map[string]string{
 	"notes:read":  "Read all your notes",
 	"notes:write": "Change and create notes",
-	"network":     "Use the internet, and send what it can read there",
+	"network":     "Use the internet and your local network, and send what it can read there",
 }
 
 var validID = regexp.MustCompile(`^[a-z0-9-]{1,40}$`)
@@ -187,6 +187,7 @@ func main() {
 		Addr:              ":" + cmp.Or(os.Getenv("PORT"), "8080"),
 		Handler:           handler,
 		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
 		WriteTimeout:      30 * time.Second,
 		IdleTimeout:       2 * time.Minute,
 	}

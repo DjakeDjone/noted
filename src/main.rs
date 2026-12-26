@@ -258,7 +258,7 @@ impl Workspace {
         this
     }
 
-    /// Loads the plugins once the window is there, and from then on does what they ask for.
+    /// Does what plugins ask for, once they're loaded: `list_notes` does that when it knows which notes there are.
     fn start_plugins(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (plugins, mut heard) = Plugins::new(&self.drafts);
         cx.set_global(plugins);
@@ -275,7 +275,6 @@ impl Workspace {
         })
         .detach();
         cx.spawn_in(window, async move |this, cx| {
-            this.update(cx, |this, cx| this.reload_plugins(cx)).ok();
             while let Some(said) = heard.next().await {
                 if this.update_in(cx, |this, window, cx| this.hear(said, window, cx)).is_err() {
                     break;
@@ -287,7 +286,7 @@ impl Workspace {
 
     fn reload_plugins(&mut self, cx: &mut Context<Self>) {
         self.tell("open", None, cx);
-        for error in cx.update_global::<Plugins, _>(|plugins, _| plugins.load()) {
+        for error in cx.update_global::<Plugins, _>(|plugins, cx| plugins.load(cx)) {
             self.fail(error);
         }
         cx.notify();
@@ -326,26 +325,13 @@ impl Workspace {
                 // Now, so that its code blocks below are drawn from the new text.
                 self.tell("change", None, cx);
             } else {
-                self.fail(format!("{name}: the note changed in the meantime, so it was left as it is. Try again"));
+                self.say(format!("{name}: the note changed in the meantime, so it was left as it is. Try again"), cx);
             }
             cx.notify();
         }
-        if let Some(notice) = outcome.notice {
-            let wait = cx.spawn(async move |this, cx| {
-                cx.background_executor().timer(NOTICE).await;
-                this.update(cx, |this, cx| {
-                    this.notice = None;
-                    cx.notify();
-                })
-                .ok();
-            });
-            fonts::ensure(&notice, cx);
-            self.notice = Some((format!("{name}: {notice}").into(), wait));
-            cx.notify();
-        }
-        if let Some(error) = outcome.error {
-            self.fail(format!("{name}: {error}"));
-            cx.notify();
+        // An error matters more than a notice.
+        if let Some(text) = outcome.error.or(outcome.notice) {
+            self.say(format!("{name}: {text}"), cx);
         }
         if outcome.wrote {
             self.list_notes(cx);
@@ -370,6 +356,21 @@ impl Workspace {
             self.close_palette(window, cx);
             self.ask(Question::Plugin(plugin), question, &value, window, cx);
         }
+    }
+
+    /// Shows something a plugin says for a while. Unlike an error of ours, saving the note doesn't end it.
+    fn say(&mut self, text: String, cx: &mut Context<Self>) {
+        let wait = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(NOTICE).await;
+            this.update(cx, |this, cx| {
+                this.notice = None;
+                cx.notify();
+            })
+            .ok();
+        });
+        fonts::ensure(&text, cx);
+        self.notice = Some((text.into(), wait));
+        cx.notify();
     }
 
     fn call_plugin(&mut self, plugin: &str, call: Value, cx: &mut Context<Self>) {
@@ -568,7 +569,12 @@ impl Workspace {
                 this.include_draft(cx);
                 if let Some(plugins) = cx.try_global::<Plugins>() {
                     let mut shared = plugins.shared();
-                    (shared.entries, shared.folder) = (this.entries.clone(), this.folder.clone());
+                    // Without a folder in the sidebar, new notes have no place.
+                    let folder = if this.folders.is_empty() { PathBuf::new() } else { this.folder.clone() };
+                    (shared.entries, shared.folder) = (this.entries.clone(), folder);
+                }
+                if cx.try_global::<Plugins>().is_some_and(|plugins| !plugins.loaded) {
+                    this.reload_plugins(cx);
                 }
                 if this.entries == previous {
                     return;
@@ -618,7 +624,7 @@ impl Workspace {
             self.save(cx);
         } else if let Ok(Some(theirs)) = self.note.read() {
             if !self.is_draft() {
-                notes::keep_version(&self.drafts, &self.note.path, text, false).ok();
+                notes::keep_version(&self.drafts, &self.note.path, text, true).ok();
             }
             self.editor.update(cx, |editor, cx| editor.reload(theirs, cx));
             cx.notify();
@@ -810,7 +816,8 @@ impl Workspace {
             Ok(conflict) => conflict,
             Err(error) => return self.fail(format!("Can't save: {error}")),
         };
-        let moved = note.path != self.note.path;
+        let from = self.note.path.clone();
+        let moved = note.path != from;
         let discarded = if self.is_draft() && moved { self.note.discard() } else { Ok(()) };
         self.note = note;
         self.save = None;
@@ -828,6 +835,7 @@ impl Workspace {
         });
         notes::opened(&mut self.recent, &self.note.path, &self.drafts);
         self.update_title(window, cx);
+        self.tell("rename", Some(from), cx);
         self.list_notes(cx);
     }
 
@@ -844,7 +852,9 @@ impl Workspace {
 
     fn ask(&mut self, question: Question, text: impl Into<SharedString>, answer: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.question = question;
-        let palette = cx.new(|cx| Palette::ask(text.into(), answer, window, cx));
+        let text = text.into();
+        fonts::ensure(&text, cx);
+        let palette = cx.new(|cx| Palette::ask(text, answer, window, cx));
         self.show_palette(palette, window, cx);
     }
 
@@ -855,10 +865,10 @@ impl Workspace {
                 return self.call_plugin(&plugin, json!({ "kind": "answer", "value": answer }), cx);
             }
             Question::PluginSetting { plugin, key, number } => {
-                let value = if *number { answer.trim().parse::<f64>().map(|number| json!(number)) } else { Ok(json!(answer)) };
+                let value = if *number { answer.trim().parse::<f64>().ok().filter(|number| number.is_finite()).map(|number| json!(number)) } else { Some(json!(answer)) };
                 match value {
-                    Ok(value) => cx.global::<Plugins>().send(plugin, Message::Setting { key: key.clone(), value }),
-                    Err(_) => self.fail(format!("“{answer}” isn't a number")),
+                    Some(value) => cx.global::<Plugins>().send(plugin, Message::Setting { key: key.clone(), value }),
+                    None => self.fail(format!("“{answer}” isn't a number")),
                 }
                 // Back to where the setting is.
                 return self.toggle_plugins(&TogglePlugins, window, cx);
@@ -904,15 +914,17 @@ impl Workspace {
         if to == from || !self.save(cx) {
             return;
         }
-        if let Err(error) = notes::rename(&from, &to) {
-            self.fail(format!("Can't rename: {error}"));
-            return cx.notify();
-        }
         let moved = |path: &PathBuf| match path.strip_prefix(&from) {
             Ok(rest) if rest.as_os_str().is_empty() => to.clone(),
             Ok(rest) => to.join(rest),
             Err(_) => path.clone(),
         };
+        let root = self.folders.iter().filter(|folder| from.starts_with(folder)).max_by_key(|folder| folder.as_os_str().len()).cloned();
+        let relinked = self.relinked(|path| moved(&path.to_path_buf()), &moved(&root.unwrap_or_default()));
+        if let Err(error) = notes::rename(&from, &to) {
+            self.fail(format!("Can't rename: {error}"));
+            return cx.notify();
+        }
         self.folders = self.folders.iter().map(moved).collect();
         if let Err(error) = notes::save_folders(&self.drafts, &self.folders) {
             self.fail(format!("Can't remember the new name for next time: {error}"));
@@ -927,15 +939,44 @@ impl Workspace {
             }
         }
         self.folder = moved(&self.folder);
-        self.note.path = moved(&self.note.path);
+        let old = self.note.path.clone();
+        self.note.path = moved(&old);
+        let stale = relinked.into_iter().filter_map(|(mut note, text)| {
+            note.path = moved(&note.path);
+            note.write(&text).is_err().then_some(())
+        }).count();
+        if stale > 0 {
+            self.fail(format!("Renamed, but {stale} notes still link to the old name"));
+        }
+        let mut note = Note::new(self.note.path.clone());
+        let text = note.read();
         let directory = self.directory();
-        self.editor.update(cx, |editor, _| {
+        self.editor.update(cx, |editor, cx| {
             editor.set_directory(directory);
             editor.set_path(self.note.path.clone());
+            if let Ok(Some(text)) = text {
+                self.note = note;
+                if text != editor.text() {
+                    editor.reload(text, cx);
+                }
+            }
         });
+        notes::opened(&mut self.recent, &self.note.path, &self.drafts);
         self.update_title(window, cx);
+        self.tell("rename", Some(old), cx);
         self.list_notes(cx);
         cx.notify();
+    }
+
+    /// The notes with links that `moved`, which gives each path its new place, changes, and their new texts. To be
+    /// found before moving, while the links still lead somewhere. `root` is the sidebar folder of the new places.
+    fn relinked(&self, moved: impl Fn(&Path) -> PathBuf, root: &Path) -> Vec<(Note, String)> {
+        self.entries.iter().filter_map(|entry| {
+            let mut note = Note::new(entry.path.clone());
+            let text = note.read().ok()??;
+            let text = notes::relink(&text, &entry.path, &self.entries, &moved, root)?;
+            Some((note, text))
+        }).collect()
     }
 
     fn reveal_note(&mut self, _: &RevealNote, _: &mut Window, cx: &mut Context<Self>) {
@@ -1190,25 +1231,15 @@ impl Workspace {
         let parent = |path: &Path| path.parent().map(Path::to_path_buf).unwrap_or_default();
         let root = self.folders.iter().filter(|folder| to.starts_with(folder)).max_by_key(|folder| folder.as_os_str().len()).cloned();
         let root = root.unwrap_or_else(|| parent(&to));
-        // Links are changed as found before the move, while they still lead to the note.
-        let mut relinked = Vec::new();
-        for entry in &self.entries {
-            let mut note = Note::new(entry.path.clone());
-            let Ok(Some(text)) = note.read() else { continue };
-            let (folder, own) = (parent(&entry.path), entry.path == from);
-            let new_folder = if own { parent(&to) } else { folder.clone() };
-            if let Some(text) = notes::relink(&text, &folder, &new_folder, &self.entries, &from, &to, &root) {
-                relinked.push((note, text, own));
-            }
-        }
+        let relinked = self.relinked(|path| if path == from { to.clone() } else { path.to_path_buf() }, &root);
         if let Err(error) = notes::rename(&from, &to) {
             self.fail(format!("Can't rename: {error}"));
             return cx.notify();
         }
         let old = notes::name(&from);
         let mut stale = 0;
-        for (mut note, text, own) in relinked {
-            if own {
+        for (mut note, text) in relinked {
+            if note.path == from {
                 note.path = to.clone();
             }
             if note.write(&text).is_err() {
@@ -2321,7 +2352,8 @@ mod tests {
     fn the_sidebar_menus_rename_folders_add_notes_and_fold(cx: &mut TestAppContext) {
         let root = temp("menus");
         fs::create_dir_all(root.join("Work")).unwrap();
-        fs::write(root.join("Work/Plan.md"), "plan").unwrap();
+        fs::write(root.join("Work/Plan.md"), "plan [[Work/Plan]]").unwrap();
+        fs::write(root.join("Links.md"), "[p](Work/Plan.md) [[Work/Plan]]").unwrap();
         let (workspace, cx) = cx.add_window_view(|window, cx| {
             commands::bind_keys(cx);
             Workspace::new(Some(root.clone()), Some(root.join("Work/Plan.md")), root.join("data/drafts"), window, cx)
@@ -2342,6 +2374,11 @@ mod tests {
         cx.run_until_parked();
         assert!(root.join("Jobs/Plan.md").is_file() && !root.join("Work").exists());
         assert_eq!(workspace.read_with(cx, |this, _| this.note.path.clone()), root.join("Jobs/Plan.md"));
+        // Links into the folder follow, in other notes and in the open one.
+        assert_eq!(fs::read_to_string(root.join("Links.md")).unwrap(), "[p](Jobs/Plan.md) [[Jobs/Plan]]");
+        assert_eq!(fs::read_to_string(root.join("Jobs/Plan.md")).unwrap(), "plan [[Jobs/Plan]]");
+        assert_eq!(workspace.read_with(cx, |this, cx| this.editor.read(cx).text().to_string()), "plan [[Jobs/Plan]]");
+        workspace.read_with(cx, |this, _| assert_eq!(this.error, None));
 
         run(Workspace::folder_menu(root.clone(), true), "New note here…", cx);
         cx.simulate_input("Idea");
@@ -2353,7 +2390,7 @@ mod tests {
         run(Workspace::folders_menu(), "Collapse all", cx);
         assert_eq!(workspace.read_with(cx, |this, _| this.sidebar_rows().len()), 2); // NOTES and the folder
         cx.simulate_keystrokes("secondary-shift-e");
-        assert_eq!(workspace.read_with(cx, |this, _| this.sidebar_rows().len()), 5);
+        assert_eq!(workspace.read_with(cx, |this, _| this.sidebar_rows().len()), 6);
 
         // Escape closes the menu; items show their shortcuts.
         workspace.update_in(cx, |this, window, cx| this.show_menu(Default::default(), Workspace::folders_menu(), window, cx));
@@ -2398,20 +2435,22 @@ mod tests {
         assert_eq!(notes::pinned(&drafts), std::slice::from_ref(&b));
         assert_eq!(notes::sort(&drafts), Sort::Property("due".into()));
 
-        // Another program's change shows up without switching notes, and the version before is kept.
+        // Another program's change shows up without switching notes, and the version before is kept,
+        // although one was kept a moment ago.
+        notes::keep_version(&drafts, &b, "older", true).unwrap();
         let text = |cx: &mut gpui::VisualTestContext| workspace.read_with(cx, |this, cx| this.editor.read(cx).text().to_string());
         fs::write(&b, "B changed").unwrap();
         cx.executor().advance_clock(super::DISK_CHECK);
         cx.run_until_parked();
         assert_eq!(text(cx), "B changed");
-        assert_eq!(notes::versions(&drafts, &b).len(), 1);
+        assert_eq!(notes::versions(&drafts, &b).len(), 2);
 
         // Restoring it keeps the current version first; Ctrl+Z takes it back.
         workspace.update_in(cx, |this, window, cx| this.note_history(&NoteHistory, window, cx));
         cx.simulate_keystrokes("enter");
         cx.run_until_parked();
         assert_eq!(text(cx), "B");
-        assert_eq!(notes::versions(&drafts, &b).len(), 2);
+        assert_eq!(notes::versions(&drafts, &b).len(), 3);
         cx.executor().advance_clock(super::SAVE_DELAY);
         cx.run_until_parked();
         assert_eq!(fs::read_to_string(&b).unwrap(), "B");
@@ -2521,7 +2560,6 @@ mod tests {
         let clicks: Vec<u64> = json["children"].as_array().unwrap().iter().map(|note| note["children"][1]["click"].as_u64().unwrap()).collect();
         workspace.update(cx, |this, cx| this.editor.update(cx, |editor, cx| editor.click_block(clicks[1], cx)));
         wait(cx, "ticked task", |_| fs::read_to_string(notes.join("B.md")).unwrap() == "- [x] there");
-cx.run_until_parked(); std::thread::sleep(Duration::from_millis(300)); cx.run_until_parked(); eprintln!("{:?} {:?}", block(cx), workspace.read_with(cx, |this, _| this.error.clone()));
         wait(cx, "shorter list", |cx| !block(cx)[0].contains("there"));
         // One in the open note changes in the editor, as an undo step.
         let json: serde_json::Value = serde_json::from_str(&block(cx)[0]).unwrap();
