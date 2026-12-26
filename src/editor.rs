@@ -10,6 +10,7 @@ use crate::{
     palette::{self, Heading, opening},
     script::Language,
     syntax::Token,
+    table::{self, Table},
     theme::{self, px},
 };
 use gpui::{prelude::*, *};
@@ -58,8 +59,21 @@ pub const TEXT: &str = "Note || Field";
 
 actions!(
     editor,
-    [Backspace, Delete, DeleteWord, DeleteNextWord, Newline, Indent, Outdent, SelectAll, Cut, Copy, Paste, Undo, Redo, InsertLink, InsertImage, ToggleTask, DuplicateLines, DeleteLines, Dismiss, IgnoreWord]
+    [Backspace, Delete, DeleteWord, DeleteNextWord, Newline, Indent, Outdent, SelectAll, Cut, Copy, Paste, Undo, Redo, InsertLink, InsertImage, ToggleTask, DuplicateLines, DeleteLines, Dismiss, IgnoreWord, InsertTable]
 );
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum TableChange {
+    AddRow,
+    AddColumn,
+    DeleteRow,
+    DeleteColumn,
+}
+
+/// Changes the table at the caret.
+#[derive(Clone, PartialEq, Action)]
+#[action(namespace = editor, no_json)]
+pub struct EditTable(pub TableChange);
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Motion {
@@ -315,6 +329,8 @@ pub struct Editor {
     picker: Option<Picker>,
     /// Notes a `[[link` can name.
     notes: Vec<Entry>,
+    /// The titles of all notes, drafts first and newest first, for suggesting the next one.
+    titles: Vec<String>,
     /// The pending suggestion; replacing it drops the old one.
     suggesting: Task<()>,
     /// Grammar and spelling mistakes, sorted, drawn with a wavy underline.
@@ -434,6 +450,7 @@ impl Editor {
             describing: Vec::new(),
             picker: None,
             notes: Vec::new(),
+            titles: Vec::new(),
             suggesting: Task::ready(()),
             mistakes: Vec::new(),
             checking: Task::ready(()),
@@ -471,6 +488,7 @@ impl Editor {
     /// The notes that typing `[[` offers.
     pub fn set_notes(&mut self, notes: &[Entry]) {
         self.notes = notes.iter().filter(|note| !note.draft).cloned().collect();
+        self.titles = notes.iter().map(|note| note.name.clone()).filter(|name| name != "Untitled").collect();
     }
 
     /// The note's headings, for jumping to them.
@@ -609,9 +627,18 @@ impl Editor {
     fn suggest(&mut self, cx: &mut Context<Self>) {
         let at = self.head;
         let at_end = self.text[at..].starts_with('\n') || at == self.text.len();
-        if !theme::autocomplete() || self.field.is_some() || self.anchor != at || !at_end || self.marked.is_some()
-            || !complete::downloaded()
+        if !theme::autocomplete() || self.field.is_some() || self.anchor != at || !at_end || self.marked.is_some() {
+            return;
+        }
+        let start = self.line_start(at);
+        if self.text[..start].trim().is_empty()
+            && let Some(title) = complete::title(&self.text[start..at], &self.titles, &notes::today())
         {
+            self.suggestion = Some((at, title));
+            self.suggested = Instant::now();
+            return cx.notify();
+        }
+        if !complete::downloaded() {
             return;
         }
         // `select` drops this task, so when it gets to the end, the text and caret are still the same.
@@ -1318,6 +1345,19 @@ impl Editor {
         if let Some(picker) = &self.picker {
             return self.take(picker.selected, cx);
         }
+        if let Some(lines) = self.table_at_caret() {
+            let last = &self.doc.lines[lines.end - 1];
+            let on_last = self.doc.line_at(self.head) == lines.end - 1 && lines.len() > 2;
+            if on_last && table::cells(&self.text[last.start..last.end]).iter().all(String::is_empty) {
+                // Enter on an empty last row leaves the table, as it leaves a list.
+                let (start, end) = (self.doc.lines[lines.end - 2].end, last.end);
+                return self.step(start..end, "\n\n", (start + 2, start + 2), cx);
+            }
+            return self.edit_table(lines, cx, |table, (row, column)| {
+                table.rows.insert(*row + 1, table.empty_row());
+                (*row, *column) = (*row + 1, 0);
+            });
+        }
         let selection = self.selection();
         let ix = self.doc.line_at(selection.start);
         let line = &self.doc.lines[ix];
@@ -1579,6 +1619,18 @@ impl Editor {
             let end = at + text.len();
             return self.step(at..at, &text, (end, end), cx);
         }
+        if let Some(lines) = self.table_at_caret() {
+            return self.edit_table(lines, cx, |table, (row, column)| {
+                if *column + 1 < table.columns() {
+                    *column += 1;
+                } else {
+                    if *row + 1 == table.rows.len() {
+                        table.rows.push(table.empty_row());
+                    }
+                    (*row, *column) = (*row + 1, 0);
+                }
+            });
+        }
         let selection = self.selection();
         let line = &self.doc.lines[self.doc.line_at(selection.start)];
         if line.marker.is_some() || selection.end > line.end {
@@ -1591,7 +1643,84 @@ impl Editor {
     }
 
     fn outdent(&mut self, _: &Outdent, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(lines) = self.table_at_caret() {
+            return self.edit_table(lines, cx, |table, (row, column)| {
+                if *column > 0 {
+                    *column -= 1;
+                } else if *row > 0 {
+                    (*row, *column) = (*row - 1, table.columns() - 1);
+                }
+            });
+        }
         self.shift_lines(false, cx);
+    }
+
+    /// The lines of the table the caret is in, when the selection stays on one of its lines. Tables
+    /// in lists and quotes are left to the usual keys.
+    fn table_at_caret(&self) -> Option<Range<usize>> {
+        let selection = self.selection();
+        let ix = self.doc.line_at(selection.start);
+        let is_table = |line: &Line| matches!(line.block, Block::Table { .. }) && line.quotes == 0 && line.indent == 0;
+        if !is_table(&self.doc.lines[ix]) || self.doc.line_at(selection.end) != ix {
+            return None;
+        }
+        let lines = &self.doc.lines;
+        let first = (0..=ix).rev().find(|&i| matches!(lines[i].block, Block::Table { header: true, .. }))?;
+        let end = (ix + 1..lines.len()).find(|&i| !matches!(lines[i].block, Block::Table { header: false, .. })).unwrap_or(lines.len());
+        lines[first..end].iter().all(is_table).then_some(first..end)
+    }
+
+    /// Changes the table on `lines` as one undo step and lines it up. `change` gets the table and the
+    /// caret's row and column, which it may move; the caret ends after that cell's text.
+    fn edit_table(&mut self, lines: Range<usize>, cx: &mut Context<Self>, change: impl FnOnce(&mut Table, &mut (usize, usize))) {
+        let range = self.doc.lines[lines.start].start..self.doc.lines[lines.end - 1].end;
+        let source: Vec<&str> = self.text[range.clone()].split('\n').collect();
+        let mut table = table::parse(&source);
+        let line = &self.doc.lines[self.doc.line_at(self.head)];
+        let row = match self.doc.line_at(self.head) - lines.start {
+            0 | 1 => 0,
+            row => row - 1,
+        };
+        let column = table::cell_at(&self.text[line.start..line.end], self.head - line.start).min(table.columns() - 1);
+        let mut at = (row, column);
+        change(&mut table, &mut at);
+        let (row, column) = (at.0.min(table.rows.len() - 1), at.1.min(table.columns() - 1));
+        let (text, starts) = table.write();
+        let caret = range.start + starts[row][column] + table.rows[row][column].len();
+        self.step(range, &text, (caret, caret), cx);
+    }
+
+    fn change_table(&mut self, action: &EditTable, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(lines) = self.table_at_caret() else {
+            return cx.emit(EditorEvent::Failed("Put the caret in a table first".into()));
+        };
+        self.edit_table(lines, cx, |table, (row, column)| match action.0 {
+            TableChange::AddRow => {
+                table.rows.insert(*row + 1, table.empty_row());
+                (*row, *column) = (*row + 1, 0);
+            }
+            TableChange::AddColumn => {
+                table.insert_column(*column + 1);
+                *column += 1;
+            }
+            // The header stays: a table needs one.
+            TableChange::DeleteRow if *row > 0 => {
+                table.rows.remove(*row);
+            }
+            TableChange::DeleteColumn if table.columns() > 1 => table.remove_column(*column),
+            TableChange::DeleteRow | TableChange::DeleteColumn => {}
+        });
+    }
+
+    /// Starts a table of two columns below the caret's line, with the first heading selected.
+    fn insert_table(&mut self, _: &InsertTable, _: &mut Window, cx: &mut Context<Self>) {
+        let line = &self.doc.lines[self.doc.line_at(self.head)];
+        let empty = self.text[line.start..line.end].trim().is_empty();
+        let at = if empty { line.start..line.end } else { line.end..line.end };
+        let before = if empty { "" } else { "\n\n" };
+        let (text, starts) = table::parse(&["| Column 1 | Column 2 |", "|-|-|", "| | |"]).write();
+        let start = at.start + before.len() + starts[0][0];
+        self.step(at, &format!("{before}{text}"), (start, start + "Column 1".len()), cx);
     }
 
     fn format(&mut self, format: &Format, _: &mut Window, cx: &mut Context<Self>) {
@@ -3269,6 +3398,8 @@ impl Render for Editor {
             .on_action(cx.listener(Self::move_lines))
             .on_action(cx.listener(Self::duplicate_lines))
             .on_action(cx.listener(Self::delete_lines))
+            .on_action(cx.listener(Self::change_table))
+            .on_action(cx.listener(Self::insert_table))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
             .on_mouse_move(cx.listener(Self::mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::mouse_up))
@@ -4029,6 +4160,56 @@ mod tests {
         assert!(!blink(cx));
         cx.simulate_input("!");
         assert!(editor.read_with(cx, |editor, _| editor.caret_on));
+    }
+
+    /// Like `press`, with the caret at `^`, since tables are full of `|`.
+    fn press_in_table(cx: &mut TestAppContext, text: &str, keys: &[&str]) -> String {
+        let caret = text.find('^').unwrap();
+        let (editor, cx) = open(cx, &text.replacen('^', "", 1));
+        editor.update(cx, |editor, cx| editor.select(caret, caret, cx));
+        cx.run_until_parked();
+        for key in keys {
+            match key.strip_prefix('\'') {
+                Some(text) => cx.simulate_input(text.trim_end_matches('\'')),
+                None => cx.simulate_keystrokes(key),
+            }
+        }
+        editor.read_with(cx, |editor, _| {
+            let mut text = editor.text.clone();
+            text.insert(editor.head, '^');
+            text
+        })
+    }
+
+    #[gpui::test]
+    fn tab_and_enter_move_through_tables(cx: &mut TestAppContext) {
+        let table = "| a | bb |\n|-|-:|\n| c | d |";
+        let at = |after: &str| table.replacen(after, &format!("{after}^"), 1);
+        assert_eq!(press_in_table(cx, &at("a"), &["tab"]), "| a   |  bb^ |\n| --- | --: |\n| c   |   d |");
+        assert_eq!(press_in_table(cx, &at("d"), &["tab", "'x'"]), "| a   |  bb |\n| --- | --: |\n| c   |   d |\n| x^    |     |");
+        assert_eq!(press_in_table(cx, &at("c"), &["shift-tab"]), "| a   |  bb^ |\n| --- | --: |\n| c   |   d |");
+        assert_eq!(press_in_table(cx, &at("a"), &["enter", "'new'"]), "| a   |  bb |\n| --- | --: |\n| new^    |     |\n| c   |   d |");
+        // Enter on an empty last row leaves the table.
+        assert_eq!(press_in_table(cx, &format!("{table}\n| ^| |"), &["enter"]), format!("{table}\n\n^"));
+        assert_eq!(press_in_table(cx, "x^", &["enter"]), "x\n^");
+    }
+
+    #[gpui::test]
+    fn commands_change_tables(cx: &mut TestAppContext) {
+        use super::{EditTable, InsertTable, TableChange};
+        let run = |cx: &mut TestAppContext, text: &str, action: Box<dyn gpui::Action>| {
+            let caret = text.find('^').unwrap();
+            let (editor, cx) = open(cx, &text.replacen('^', "", 1));
+            editor.update(cx, |editor, cx| editor.select(caret, caret, cx));
+            cx.update(|window, cx| window.dispatch_action(action, cx));
+            editor.read_with(cx, |editor, _| editor.text.clone())
+        };
+        let table = "| a | b |\n|-|-|\n| c^ | d |";
+        assert_eq!(run(cx, table, Box::new(EditTable(TableChange::AddColumn))), "| a   |     | b   |\n| --- | --- | --- |\n| c   |     | d   |");
+        assert_eq!(run(cx, table, Box::new(EditTable(TableChange::DeleteColumn))), "| b   |\n| --- |\n| d   |");
+        assert_eq!(run(cx, table, Box::new(EditTable(TableChange::DeleteRow))), "| a   | b   |\n| --- | --- |");
+        assert_eq!(run(cx, table, Box::new(EditTable(TableChange::AddRow))), "| a   | b   |\n| --- | --- |\n| c   | d   |\n|     |     |");
+        assert_eq!(run(cx, "Intro^", Box::new(InsertTable)), "Intro\n\n| Column 1 | Column 2 |\n| -------- | -------- |\n|          |          |");
     }
 
     #[gpui::test]

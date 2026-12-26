@@ -1,9 +1,9 @@
 //! Every command with a shortcut. The same table binds the keys and fills the Ctrl+K menu.
 
 use crate::{
-    AddFolder, DeleteNote, ExportHtml, FindInNote, GoToHeading, MoveNote, NewNote, NextNote, OpenPath, PreviousNote, Quit, RenameNote, ReplaceInNote, Save,
-    RemoveFolder, SaveAs, TodaysNote, ToggleGraph, ToggleSettings, ToggleSidebar, ZoomIn, ZoomOut,
-    editor::{self, DeleteLines, DuplicateLines, Format, InsertImage, InsertLink, Kind, MoveLines, Redo, SelectAll, ToggleTask, TurnInto, Undo},
+    AddFolder, CloseMenu, CollapseFolders, DeleteNote, ExpandFolders, ExportHtml, ExportPdf, FindInNote, GoToHeading, MoveNote, NewNote, NextNote, NoteHistory, OpenPath, PreviousNote, Quit, RenameNote, ReplaceInNote, Save,
+    RemoveFolder, RevealNote, SaveAs, SortBy, SortNotes, TodaysNote, ToggleGraph, TogglePin, ToggleSettings, ToggleSidebar, ZoomIn, ZoomOut,
+    editor::{self, DeleteLines, DuplicateLines, EditTable, Format, InsertImage, InsertLink, InsertTable, Kind, MoveLines, Redo, SelectAll, TableChange, ToggleTask, TurnInto, Undo},
     find, graph, palette, settings,
 };
 use gpui::{Action, App, KeyBinding};
@@ -41,16 +41,26 @@ pub fn all() -> Vec<Command> {
     vec![
         global("New note", "secondary-n", NewNote),
         global("Open file", "secondary-o", OpenPath),
-        global("Add folder to the sidebar", "", AddFolder),
+        global("Add folder to the sidebar", "secondary-alt-o", AddFolder),
         global("Remove this folder from the sidebar", "", RemoveFolder),
         global("Save", "secondary-s", Save),
         global("Save as", "secondary-shift-s", SaveAs),
         global("Rename note", "f2", RenameNote),
-        global("Move note to another folder", "", MoveNote),
-        global("Delete note", "", DeleteNote),
+        global("Move note to another folder", "secondary-shift-m", MoveNote),
+        global("Delete note", "secondary-shift-delete", DeleteNote),
+        global("Show note in file manager", "secondary-shift-r", RevealNote),
+        global("Pin or unpin note", "secondary-shift-p", TogglePin),
+        global("Earlier versions of this note", "secondary-shift-h", NoteHistory),
+        global("Sort notes by name", "", SortNotes(SortBy::Name)),
+        global("Sort notes by date modified", "", SortNotes(SortBy::Modified)),
+        global("Sort notes by date created", "", SortNotes(SortBy::Created)),
+        global("Sort notes by a property…", "", SortNotes(SortBy::Property)),
+        global("Collapse all folders", "secondary-shift-c", CollapseFolders),
+        global("Expand all folders", "secondary-shift-e", ExpandFolders),
         global("Today's note", "secondary-t", TodaysNote),
         global("Go to heading", "secondary-g", GoToHeading),
         global("Export as HTML", "", ExportHtml),
+        global("Export as PDF", "", ExportPdf),
         global("Next note", "ctrl-tab", NextNote),
         global("Previous note", "ctrl-shift-tab", PreviousNote),
         global("Toggle sidebar", "secondary-b", ToggleSidebar),
@@ -66,6 +76,11 @@ pub fn all() -> Vec<Command> {
         note("Inline code", "secondary-e", Format("`")),
         note("Insert link", "secondary-l", InsertLink),
         note("Insert image", "secondary-shift-i", InsertImage),
+        note("Insert table", "", InsertTable),
+        note("Add table row", "", EditTable(TableChange::AddRow)),
+        note("Add table column", "", EditTable(TableChange::AddColumn)),
+        note("Delete table row", "", EditTable(TableChange::DeleteRow)),
+        note("Delete table column", "", EditTable(TableChange::DeleteColumn)),
         note("Paragraph", "secondary-0", TurnInto(Kind::Paragraph)),
         note("Heading 1", "secondary-1", TurnInto(Kind::Heading(1))),
         note("Heading 2", "secondary-2", TurnInto(Kind::Heading(2))),
@@ -97,7 +112,7 @@ pub fn bind_keys(cx: &mut App) {
     graph::bind_keys(cx);
     cx.bind_keys(all().into_iter().filter_map(|command| command.binding));
     // + is Shift+= on US keyboards.
-    cx.bind_keys([KeyBinding::new("secondary-=", ZoomIn, None)]);
+    cx.bind_keys([KeyBinding::new("secondary-=", ZoomIn, None), KeyBinding::new("escape", CloseMenu, Some("Menu"))]);
 }
 
 /// The keys of a shortcut as people write them: `secondary-shift-k` is Ctrl, Shift, K.

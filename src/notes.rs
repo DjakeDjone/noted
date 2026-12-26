@@ -19,6 +19,39 @@ pub struct Entry {
     pub root: PathBuf,
 }
 
+/// The order of the notes in each folder of the sidebar.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum Sort {
+    #[default]
+    Name,
+    /// Newest first, as are `Created` notes.
+    Modified,
+    Created,
+    /// By a front matter property, as text, so dates written `2024-05-31` sort by date.
+    Property(String),
+}
+
+/// Kept beside the drafts folder.
+pub fn sort(drafts: &Path) -> Sort {
+    match fs::read_to_string(drafts.with_file_name("sort")).unwrap_or_default().trim() {
+        "modified" => Sort::Modified,
+        "created" => Sort::Created,
+        other => other.strip_prefix("property:").map_or(Sort::Name, |key| Sort::Property(key.to_string())),
+    }
+}
+
+pub fn save_sort(drafts: &Path, sort: &Sort) -> io::Result<()> {
+    let text = match sort {
+        Sort::Name => "name".to_string(),
+        Sort::Modified => "modified".into(),
+        Sort::Created => "created".into(),
+        Sort::Property(key) => format!("property:{key}"),
+    };
+    let file = drafts.with_file_name("sort");
+    fs::create_dir_all(file.parent().unwrap_or(&file))?;
+    fs::write(file, text)
+}
+
 #[derive(Clone)]
 pub struct Note {
     pub path: PathBuf,
@@ -46,6 +79,16 @@ impl Note {
         let text = disk.replace("\r\n", "\n");
         self.disk = Some(Arc::new(disk));
         Ok(Some(text))
+    }
+
+    /// The text last read or written, line endings normalized.
+    pub fn on_disk(&self) -> Option<String> {
+        self.disk.as_deref().map(|disk| disk.replace("\r\n", "\n"))
+    }
+
+    /// The file's text, line endings normalized, if another program changed it since we last saw it.
+    pub fn changed_elsewhere(&self) -> io::Result<Option<String>> {
+        Ok(read(&self.path)?.filter(|theirs| Some(theirs) != self.disk.as_deref()).map(|theirs| theirs.replace("\r\n", "\n")))
     }
 
     pub fn is_dirty(&self, text: &str) -> bool {
@@ -147,7 +190,7 @@ pub fn list(folder: &Path) -> Vec<Entry> {
 
 /// Every note in a folder and its subfolders: first the top level, then each subfolder by name.
 /// Hidden folders (`.git`, `.obsidian`, `.trash`) are skipped, and so is anything linked from elsewhere.
-pub fn tree(root: &Path) -> Vec<Entry> {
+pub fn tree(root: &Path, sort: &Sort) -> Vec<Entry> {
     // shortcut: stops after this many folders, so opening a home folder stays quick; index in the background if that's too few.
     const MAX_FOLDERS: usize = 2000;
     let mut entries = list(root);
@@ -176,10 +219,30 @@ pub fn tree(root: &Path) -> Vec<Entry> {
         }
     }
     // By folder name at each level, so `Work/2024` stays with `Work` rather than after `Work 2`.
-    entries.sort_by_cached_key(|entry| {
-        let folders: Vec<String> = entry.folder.to_lowercase().split('/').map(String::from).collect();
-        (folders, entry.name.to_lowercase())
-    });
+    let folders = |entry: &Entry| -> Vec<String> { entry.folder.to_lowercase().split('/').map(String::from).collect() };
+    entries.sort_by_cached_key(|entry| (folders(entry), entry.name.to_lowercase()));
+    // Then within each folder; the sorts are stable, so ties stay by name.
+    match sort {
+        Sort::Name => {}
+        Sort::Modified | Sort::Created => {
+            let created = *sort == Sort::Created;
+            let time = |path: &Path| fs::metadata(path).and_then(|data| if created { data.created() } else { data.modified() }).ok();
+            entries.sort_by_cached_key(|entry| (folders(entry), std::cmp::Reverse(time(&entry.path))));
+        }
+        Sort::Property(key) => {
+            let value = |path: &Path| {
+                let text = fs::read_to_string(path).ok()?;
+                let (_, properties) = crate::markdown::front_matter(&text)?;
+                let property = properties.into_iter().find(|property| property.key.eq_ignore_ascii_case(key))?;
+                Some(property.values.join(", ").to_lowercase())
+            };
+            // Notes without the property go last.
+            entries.sort_by_cached_key(|entry| {
+                let value = value(&entry.path);
+                (folders(entry), value.is_none(), value)
+            });
+        }
+    }
     for entry in &mut entries {
         entry.root = root.to_path_buf();
     }
@@ -271,26 +334,46 @@ pub fn rename(from: &Path, to: &Path) -> io::Result<()> {
     fs::rename(from, to)
 }
 
-/// `text` with its links to the note called `old` changed to `new`: `[[old]]`, `[[old|…]]`, `[[old#…]]`
-/// and `[…](old.md)`. `None` if there were none.
-// shortcut: wiki links with a folder (`[[Projects/old]]`) and markdown links into other folders keep the old name.
-pub fn relink(text: &str, old: &str, new: &str) -> Option<String> {
-    let encoded = |name: &str| name.replace(' ', "%20");
-    let lower = crate::palette::lowercase(text);
-    let wiki = format!("[[{}", crate::palette::lowercase(old));
+/// `text`, of a note that was in `folder` and is now in `new_folder`, with its links changed for
+/// the note that moved from `from` to `to`: links to it lead to `to`, and when `text` is that note's
+/// own, its relative links still lead where they did. `entries` are the notes before the move, and
+/// `root` is the sidebar folder `to` is in. Call it before moving the file. `None` if nothing changed.
+pub fn relink(text: &str, folder: &Path, new_folder: &Path, entries: &[Entry], from: &Path, to: &Path, root: &Path) -> Option<String> {
+    let doc = crate::markdown::parse(text);
+    let images = doc.lines.iter().flat_map(|line| &line.images).map(|image| (image.range.clone(), image.target.clone(), text[image.range.start..].starts_with("![[")));
     let mut changes: Vec<(std::ops::Range<usize>, String)> = Vec::new();
-    for (ix, _) in lower.match_indices(&wiki) {
-        let end = ix + wiki.len();
-        if matches!(lower.as_bytes().get(end), Some(b']' | b'|' | b'#')) {
-            changes.push((ix + 2..end, new.to_string()));
+    for (range, dest, wiki) in doc.links.iter().map(|link| (link.range.clone(), link.target.clone(), link.wiki)).chain(images) {
+        let name = dest.split('#').next().unwrap_or("");
+        if name.is_empty() || dest.contains("://") || dest.starts_with("mailto:") {
+            continue;
         }
-    }
-    for old_link in [format!("]({old}.md"), format!("]({}.md", encoded(old))] {
-        for (ix, _) in text.match_indices(&old_link) {
-            if matches!(text.as_bytes().get(ix + old_link.len()), Some(b')' | b'#' | b' ')) && !changes.iter().any(|(range, _)| range.start == ix + 2) {
-                let new = if old_link.contains("%20") { encoded(new) } else { new.to_string() };
-                changes.push((ix + 2..ix + old_link.len() - 3, new));
+        let new = if target(entries, folder, &dest, wiki).as_deref() == Some(from) {
+            if !wiki {
+                relative_link(new_folder, to)
+            } else if name.contains('/') {
+                let inside = to.strip_prefix(root).unwrap_or(to).with_extension("");
+                let path: Vec<_> = inside.components().map(|part| part.as_os_str().to_string_lossy().into_owned()).collect();
+                path.join("/") + if name.ends_with(".md") { ".md" } else { "" }
+            } else {
+                self::name(to) + if name.ends_with(".md") { ".md" } else { "" }
             }
+        } else if folder != new_folder && !wiki && !Path::new(name).is_absolute() {
+            // The moved note's own link or image, which counts from its folder.
+            let path = clean(&folder.join(name.replace("%20", " ")));
+            if !path.exists() {
+                continue;
+            }
+            relative_link(new_folder, &path)
+        } else {
+            continue;
+        };
+        let source = &text[range.clone()];
+        let Some(at) = (if wiki { source.find(&dest) } else { source.rfind(&dest) }) else { continue };
+        // Written as typed: `%20`, or spaces inside `<…>`.
+        let new = if source[..at].ends_with('<') || wiki { new.replace("%20", " ") } else { new };
+        let new = new + &dest[name.len()..];
+        if new != dest {
+            changes.push((range.start + at..range.start + at + dest.len(), new));
         }
     }
     if changes.is_empty() {
@@ -306,6 +389,21 @@ pub fn relink(text: &str, old: &str, new: &str) -> Option<String> {
     }
     out.push_str(&text[at..]);
     Some(out)
+}
+
+/// The path with `.` and `..` resolved by name, so every way to a note leads to the same path.
+fn clean(path: &Path) -> PathBuf {
+    let mut clean = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::ParentDir => {
+                clean.pop();
+            }
+            Component::CurDir => {}
+            part => clean.push(part),
+        }
+    }
+    clean
 }
 
 /// Moves a note to the trash, where the file manager can restore it.
@@ -355,13 +453,25 @@ fn trash_into(path: &Path, bin: &Path) -> io::Result<()> {
 
 /// Today's note, as in `2024-05-31.md`.
 pub fn daily(folder: &Path) -> PathBuf {
+    folder.join(format!("{}.md", today()))
+}
+
+/// As in `2024-05-31`, in local time.
+pub fn today() -> String {
     let (y, m, d, ..) = local_time();
-    folder.join(format!("{y:04}-{m:02}-{d:02}.md"))
+    format!("{y:04}-{m:02}-{d:02}")
 }
 
 /// Year, month, day, hour, minute and second, in local time where the system says what that is.
 fn local_time() -> (i64, u32, u32, u32, u32, u32) {
-    let now = std::time::UNIX_EPOCH.elapsed().unwrap_or_default().as_secs() as i64;
+    local_time_at(now())
+}
+
+fn now() -> i64 {
+    std::time::UNIX_EPOCH.elapsed().unwrap_or_default().as_secs() as i64
+}
+
+fn local_time_at(now: i64) -> (i64, u32, u32, u32, u32, u32) {
     #[cfg(unix)]
     {
         // SAFETY: localtime_r only writes the `tm` it's given.
@@ -413,13 +523,94 @@ pub fn opened(recent: &mut Vec<PathBuf>, path: &Path, drafts: &Path) {
 
 /// The folders shown in the sidebar, in the order they were added. Kept beside the drafts folder.
 pub fn folders(drafts: &Path) -> Vec<PathBuf> {
-    fs::read_to_string(drafts.with_file_name("folders")).unwrap_or_default().lines().map(PathBuf::from).collect()
+    read_paths(&drafts.with_file_name("folders"))
 }
 
 pub fn save_folders(drafts: &Path, folders: &[PathBuf]) -> io::Result<()> {
-    let file = drafts.with_file_name("folders");
-    fs::create_dir_all(file.parent().unwrap_or(&file))?;
-    fs::write(file, folders.iter().map(|path| format!("{}\n", path.display())).collect::<String>())
+    write_paths(&drafts.with_file_name("folders"), folders)
+}
+
+/// The notes pinned to the top of the sidebar, in the order they were pinned.
+pub fn pinned(drafts: &Path) -> Vec<PathBuf> {
+    read_paths(&drafts.with_file_name("pinned"))
+}
+
+pub fn save_pinned(drafts: &Path, pinned: &[PathBuf]) -> io::Result<()> {
+    write_paths(&drafts.with_file_name("pinned"), pinned)
+}
+
+fn read_paths(file: &Path) -> Vec<PathBuf> {
+    fs::read_to_string(file).unwrap_or_default().lines().map(PathBuf::from).collect()
+}
+
+fn write_paths(file: &Path, paths: &[PathBuf]) -> io::Result<()> {
+    fs::create_dir_all(file.parent().unwrap_or(file))?;
+    fs::write(file, paths.iter().map(|path| format!("{}\n", path.display())).collect::<String>())
+}
+
+/// Each note's earlier versions are in a folder of their own, beside the drafts folder.
+fn history_folder(drafts: &Path, note: &Path) -> PathBuf {
+    // FNV-1a, which unlike `DefaultHasher` stays the same between Rust versions.
+    let hash = note.as_os_str().as_encoded_bytes().iter().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+        (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3)
+    });
+    drafts.with_file_name("history").join(format!("{hash:016x}"))
+}
+
+/// Versions kept of each note, and how far apart in time, at least, unless asked for.
+const VERSIONS: usize = 100;
+const VERSIONS_APART: i64 = 10 * 60;
+
+/// Keeps `text`, an earlier version of the note at `path`, unless one was kept in the last ten
+/// minutes and this isn't `forced`. Only the newest hundred stay.
+pub fn keep_version(drafts: &Path, path: &Path, text: &str, forced: bool) -> io::Result<()> {
+    let versions = versions(drafts, path);
+    let now = now();
+    if !forced && versions.first().is_some_and(|(time, _)| now - time < VERSIONS_APART) {
+        return Ok(());
+    }
+    let folder = history_folder(drafts, path);
+    fs::create_dir_all(&folder)?;
+    // Says whose versions they are, for anyone looking.
+    fs::write(folder.join("note"), path.as_os_str().as_encoded_bytes())?;
+    let time = versions.first().map_or(now, |(time, _)| now.max(time + 1));
+    fs::write(folder.join(format!("{time}.md")), text)?;
+    for (_, old) in versions.iter().skip(VERSIONS - 1) {
+        fs::remove_file(old).ok();
+    }
+    Ok(())
+}
+
+/// Earlier versions of the note at `path`, the newest first, each with when it was kept.
+pub fn versions(drafts: &Path, path: &Path) -> Vec<(i64, PathBuf)> {
+    let mut versions: Vec<(i64, PathBuf)> = fs::read_dir(history_folder(drafts, path))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| Some((name(&entry.path()).parse().ok()?, entry.path())))
+        .collect();
+    versions.sort_by_key(|(time, _)| std::cmp::Reverse(*time));
+    versions
+}
+
+/// The versions of a note that was renamed or moved go with it.
+pub fn move_versions(drafts: &Path, from: &Path, to: &Path) -> io::Result<()> {
+    let (old, new) = (history_folder(drafts, from), history_folder(drafts, to));
+    if !old.exists() {
+        return Ok(());
+    }
+    fs::create_dir_all(&new)?;
+    for (_, version) in versions(drafts, from) {
+        fs::rename(&version, new.join(version.file_name().unwrap_or_default()))?;
+    }
+    fs::write(new.join("note"), to.as_os_str().as_encoded_bytes())?;
+    fs::remove_dir_all(old)
+}
+
+/// A moment as `2024-05-31 14:03`, in local time.
+pub fn when(time: i64) -> String {
+    let (y, mo, d, h, mi, _) = local_time_at(time);
+    format!("{y:04}-{mo:02}-{d:02} {h:02}:{mi:02}")
 }
 
 /// Drafts, newest first. Their file names are creation times, so they go by their first line.
@@ -443,7 +634,8 @@ pub fn new_draft(folder: &Path) -> PathBuf {
 
 /// What to call a note without a file name: its first line, minus markdown.
 pub fn title(text: &str) -> String {
-    let line = text.lines().find_map(|line| {
+    let body = crate::markdown::front_matter(text).map_or(text, |(range, _)| &text[range.end..]);
+    let line = body.lines().find_map(|line| {
         let line = line.trim_start_matches(['#', '>', '-', '*', '+', ' ', '\t']);
         let line = ["[ ] ", "[x] ", "[X] "].iter().find_map(|task| line.strip_prefix(task)).unwrap_or(line);
         let line: String = line.chars().filter(|c| !"*`[]".contains(*c)).take(60).collect();
@@ -502,17 +694,7 @@ pub fn resolve(folder: &Path, target: &str, wiki: bool) -> Option<PathBuf> {
     if target.is_empty() || !plain || target.contains("://") {
         return None;
     }
-    // `..` is resolved by name, so that every way to a note leads to the same path.
-    let mut path = PathBuf::new();
-    for part in std::path::absolute(folder.join(relative)).ok()?.components() {
-        match part {
-            Component::ParentDir => {
-                path.pop();
-            }
-            Component::CurDir => {}
-            part => path.push(part),
-        }
-    }
+    let path = clean(&std::path::absolute(folder.join(relative)).ok()?);
     if wiki {
         return Some(with_extension(path));
     }
@@ -559,6 +741,7 @@ mod tests {
         assert_eq!(title(" \n# "), "Untitled");
         assert_eq!(file_name("a/b: c?"), "a-b- c-.md");
         assert_eq!(file_name("../x"), "-x.md");
+        assert_eq!(title("---\ntags: [a]\n---\n# Trip"), "Trip");
     }
 
     #[test]
@@ -569,7 +752,7 @@ mod tests {
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(&path, "[[Plan]] and [x](../b.md)").unwrap();
         }
-        let entries = tree(&root);
+        let entries = tree(&root, &Sort::Name);
         let found: Vec<_> = entries.iter().map(|entry| format!("{}:{}", entry.folder, entry.name)).collect();
         assert_eq!(found, [":A", ":b", "Work:Plan", "Work/2024:Old", "Zoo:z"]);
         assert_eq!(find(&entries, "plan#Goals"), Some(root.join("Work/Plan.md")));
@@ -587,17 +770,74 @@ mod tests {
 
     #[test]
     fn renaming_updates_links() {
-        let text = "[[Old]] [[old|it]] [[Old#Part]] ![[Old]] [[Older]] [a](Old.md) [b](Old.md#x) [c](Old.mdx) Old";
+        let root = folder("relink");
+        for path in ["Old.md", "Older.md", "Work/x.md", "pic.png"] {
+            fs::create_dir_all(root.join(path).parent().unwrap()).unwrap();
+            fs::write(root.join(path), "").unwrap();
+        }
+        let entries = tree(&root, &Sort::Name);
+        let (from, to) = (root.join("Old.md"), root.join("Projects/New name.md"));
+        let relink = |text: &str, folder: &Path, new_folder: &Path| relink(text, folder, new_folder, &entries, &from, &to, &root);
+
+        let text = "[[Old]] [[old|it]] [[Old#Part]] ![[Old]] [[Older]] [a](Old.md) [b](Old.md#x) [c](Old.mdx) `[[Old]]` Old";
         assert_eq!(
-            relink(text, "Old", "New name").unwrap(),
-            "[[New name]] [[New name|it]] [[New name#Part]] ![[New name]] [[Older]] [a](New name.md) [b](New name.md#x) [c](Old.mdx) Old"
+            relink(text, &root, &root).unwrap(),
+            "[[New name]] [[New name|it]] [[New name#Part]] ![[New name]] [[Older]] [a](Projects/New%20name.md) [b](Projects/New%20name.md#x) [c](Old.mdx) `[[Old]]` Old"
         );
-        assert_eq!(relink("[a](My%20note.md)", "My note", "Yours").unwrap(), "[a](Yours.md)");
-        assert_eq!(relink("[[Other]]", "Old", "New"), None);
+        // From another folder, and wiki links that name the folder.
+        let work = root.join("Work");
+        assert_eq!(relink("[a](../Old.md) [[Old.md]]", &work, &work).unwrap(), "[a](../Projects/New%20name.md) [[New name.md]]");
+        let (x, y) = (work.join("x.md"), root.join("Projects/y.md"));
+        assert_eq!(super::relink("[[Work/x|it]] [[x]]", &root, &root, &entries, &x, &y, &root).unwrap(), "[[Projects/y|it]] [[y]]");
+        assert_eq!(relink("[a](<../Old.md>)", &work, &work).unwrap(), "[a](<../Projects/New name.md>)");
+        assert_eq!(relink("[[Older]] [x](Work/x.md)", &root, &root), None);
+        // The moved note's own links still lead where they did.
+        assert_eq!(
+            relink("[x](Work/x.md) ![p](pic.png) [web](https://a.b/c) [gone](missing.md) [me](Old.md)", &root, &root.join("Projects")).unwrap(),
+            "[x](../Work/x.md) ![p](../pic.png) [web](https://a.b/c) [gone](missing.md) [me](New%20name.md)"
+        );
         let link = |folder: &str, path: &str| relative_link(Path::new(folder), Path::new(path));
         assert_eq!(link("/n/a", "/n/a/My note.md"), "My%20note.md");
         assert_eq!(link("/n/a", "/n/a/b/c.md"), "b/c.md");
         assert_eq!(link("/n/a/b", "/n/x/c.md"), "../../x/c.md");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn sorts_by_date_and_property() {
+        let root = folder("sort");
+        for (name, text) in [("a", "---\ndue: 2024-05-02\n---"), ("b", "no front matter"), ("c", "---\ndue: 2024-01-30\n---")] {
+            fs::write(root.join(format!("{name}.md")), text).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let names = |sort: Sort| tree(&root, &sort).into_iter().map(|entry| entry.name).collect::<Vec<_>>();
+        assert_eq!(names(Sort::Name), ["a", "b", "c"]);
+        assert_eq!(names(Sort::Modified), ["c", "b", "a"]);
+        assert_eq!(names(Sort::Property("Due".into())), ["c", "a", "b"]);
+        let drafts = root.join("drafts");
+        for sort in [Sort::Created, Sort::Property("due date".into()), Sort::Name] {
+            save_sort(&drafts, &sort).unwrap();
+            assert_eq!(super::sort(&drafts), sort);
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn keeps_earlier_versions() {
+        let root = folder("versions");
+        let drafts = root.join("drafts");
+        let (note, moved) = (root.join("a.md"), root.join("b.md"));
+        keep_version(&drafts, &note, "one", false).unwrap();
+        // Too soon after the last one, unless forced.
+        keep_version(&drafts, &note, "two", false).unwrap();
+        keep_version(&drafts, &note, "three", true).unwrap();
+        let texts = |path: &Path| versions(&drafts, path).into_iter().map(|(_, path)| fs::read_to_string(path).unwrap()).collect::<Vec<_>>();
+        assert_eq!(texts(&note), ["three", "one"]);
+        move_versions(&drafts, &note, &moved).unwrap();
+        assert!(texts(&note).is_empty());
+        assert_eq!(texts(&moved), ["three", "one"]);
+        assert_eq!(when(0).len(), "1970-01-01 00:00".len());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

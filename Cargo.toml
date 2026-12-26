@@ -25,6 +25,8 @@ llama-cpp-2 = { version = "0.1.161", features = ["mtmd"] }
 mermaid-rs-renderer = { version = "0.3.1", default-features = false }
 resvg = { version = "0.45", default-features = false, features = ["text", "system-fonts"] }
 emojis = "0.9.1"
+# `%/regex/` searches in the menu; already in the dependency tree.
+regex = "1.13"
 # Checks English grammar and spelling (src/grammar.rs); `concurrent` makes the linter Send.
 harper-core = { version = "3.2.0", default-features = false, features = ["concurrent"] }
 # German checks (src/grammar.rs): which language a paragraph is in, Hunspell spelling, and LanguageTool's

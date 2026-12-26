@@ -163,7 +163,8 @@ fn toggle(id: &'static str, name: &'static str, description: impl Into<SharedStr
 }
 
 /// How sure the model must be to show a suggestion, in percent, with what that gives on held-out notes.
-const THRESHOLDS: [(u32, &str, &str); 3] = [
+const THRESHOLDS: [(u32, &str, &str); 4] = [
+    (0, "Always", "At every pause, about 1 in 6 right"),
     (10, "Often", "At about 2 in 5 pauses, a third of them right"),
     (20, "Sometimes", "At about 1 in 4 pauses, half of them right"),
     (40, "Rarely", "At about 1 in 7 pauses, 2 in 3 right"),
@@ -256,7 +257,7 @@ impl Render for Settings {
                     "thresholds",
                     "How often",
                     outcome,
-                    div().flex_none().w(px(240.)).p(px(3.)).flex().rounded(px(8.)).bg(theme::key()).children(segments),
+                    div().flex_none().w(px(310.)).p(px(3.)).flex().rounded(px(8.)).bg(theme::key()).children(segments),
                 )
                 .into_any_element(),
             );

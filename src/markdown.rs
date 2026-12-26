@@ -359,6 +359,7 @@ impl Builder<'_> {
                 Event::Start(Tag::MetadataBlock(_)) => {
                     in_code = true;
                     self.code_block(&range, Some("yaml"));
+                    self.properties(&range);
                 }
                 Event::End(TagEnd::CodeBlock | TagEnd::MetadataBlock(_)) => {
                     in_code = false;
@@ -647,6 +648,25 @@ impl Builder<'_> {
             }
         }
         (closed && bar >= width).then_some((first, last))
+    }
+
+    /// Front matter reads as a list of properties: each `key:` padded so the values line up.
+    fn properties(&mut self, range: &Range<usize>) {
+        let covered = self.covered(range);
+        let reveal = range.start..self.doc.lines[covered.end - 1].end;
+        let keys: Vec<(usize, usize, usize)> = covered
+            .filter_map(|ix| {
+                let line = &self.doc.lines[ix];
+                let text = &self.src[line.start..line.end];
+                let colon = text.find(':').filter(|_| text.starts_with(|c: char| c.is_alphanumeric() || c == '_'))?;
+                let gap = leading(&text[colon + 1..], ' ');
+                Some((line.start + colon, gap, text[..colon].chars().count()))
+            })
+            .collect();
+        let width = keys.iter().map(|(.., chars)| *chars).max().unwrap_or(0);
+        for (colon, gap, chars) in keys {
+            self.hide(colon..colon + 1 + gap, reveal.clone(), &" ".repeat(width - chars + 2));
+        }
     }
 
     fn link(&mut self, link: OpenLink) {
@@ -993,6 +1013,55 @@ pub fn tag_end(src: &str, ix: usize) -> Option<usize> {
     name.contains(|c: char| !c.is_ascii_digit()).then_some(ix + 1 + name.len())
 }
 
+/// A `key: value` of a note's front matter. A list, `[a, b]` or `- a` lines, gives several values.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Property {
+    pub key: String,
+    pub values: Vec<String>,
+    /// From the `key:` line to its last list item.
+    pub range: Range<usize>,
+}
+
+/// The YAML front matter a note starts with, `---` to `---` or `...`, and its properties.
+// shortcut: flat `key: value` and lists only, no nested maps or multi-line strings; use a YAML parser if notes need them.
+pub fn front_matter(src: &str) -> Option<(Range<usize>, Vec<Property>)> {
+    let first = src.find('\n')?;
+    if src[..first].trim_end() != "---" {
+        return None;
+    }
+    let unquote = |value: &str| value.trim().trim_matches(['"', '\'']).to_string();
+    let mut properties: Vec<Property> = Vec::new();
+    let mut at = first + 1;
+    while at <= src.len() {
+        let end = src[at..].find('\n').map_or(src.len(), |n| at + n);
+        let line = &src[at..end];
+        let trimmed = line.trim();
+        if ["---", "..."].contains(&line.trim_end()) {
+            return Some((0..end, properties));
+        }
+        if let Some(item) = trimmed.strip_prefix("- ").or((trimmed == "-").then_some(""))
+            && let Some(last) = properties.last_mut()
+        {
+            if !item.trim().is_empty() {
+                last.values.push(unquote(item));
+            }
+            last.range.end = end;
+        } else if !line.starts_with([' ', '\t', '#'])
+            && let Some((key, value)) = line.split_once(':')
+        {
+            let value = value.trim();
+            let values = match value.strip_prefix('[').and_then(|list| list.strip_suffix(']')) {
+                Some(list) => list.split(',').map(unquote).filter(|value| !value.is_empty()).collect(),
+                None if value.is_empty() => Vec::new(),
+                None => vec![unquote(value)],
+            };
+            properties.push(Property { key: key.trim().to_string(), values, range: at..end });
+        }
+        at = end + 1;
+    }
+    None
+}
+
 fn leading(text: &str, c: char) -> usize {
     text.len() - text.trim_start_matches(c).len()
 }
@@ -1142,6 +1211,27 @@ mod tests {
         };
         assert_eq!(tags("#work and #home/kids, not#this #1 # or `#code`"), ["#work", "#home/kids"]);
         assert_eq!(tags("[#x](y) https://a.org/#b"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn reads_front_matter() {
+        let src = "---\ntitle: \"Trip\"\ntags: [travel, 'work']\naliases:\n  - Plan\n  - Ideas\n# note\ndone:\n---\nBody";
+        let (range, properties) = front_matter(src).unwrap();
+        assert_eq!(&src[range], &src[..src.find("\nBody").unwrap()]);
+        let found: Vec<_> = properties.iter().map(|p| (p.key.as_str(), p.values.join(","), &src[p.range.clone()])).collect();
+        assert_eq!(
+            found,
+            [
+                ("title", "Trip".into(), "title: \"Trip\""),
+                ("tags", "travel,work".into(), "tags: [travel, 'work']"),
+                ("aliases", "Plan,Ideas".into(), "aliases:\n  - Plan\n  - Ideas"),
+                ("done", String::new(), "done:"),
+            ]
+        );
+        assert_eq!(front_matter("---\na: b\n"), None);
+        assert_eq!(front_matter("text\n---\na: b\n---"), None);
+        assert_eq!(front_matter("---\na: b\n...").unwrap().1[0].values, ["b"]);
+        assert_eq!(shown("---\ntitle: Trip\ntags: [a]\n---\nx", None), ["", "title  Trip", "tags   [a]", "", "x"]);
     }
 
     #[test]

@@ -6,6 +6,7 @@ use std::{io, process::ExitStatus};
 pub enum Language {
     JavaScript,
     Python,
+    Go,
 }
 
 impl Language {
@@ -13,6 +14,7 @@ impl Language {
         match lang.to_ascii_lowercase().as_str() {
             "javascript" | "js" => Some(Self::JavaScript),
             "python" | "py" | "python3" => Some(Self::Python),
+            "go" | "golang" => Some(Self::Go),
             _ => None,
         }
     }
@@ -29,9 +31,12 @@ impl Script {
         if !cfg!(target_os = "linux") {
             return Err("Running scripts requires Bubblewrap on Linux.".into());
         }
-        let program = match self.language {
-            Language::JavaScript => "node",
-            Language::Python => "python3",
+        let (program, tmp_size): (&[&str], &str) = match self.language {
+            Language::JavaScript => (&["node", "-"], "67108864"),
+            Language::Python => (&["python3", "-"], "67108864"),
+            // `go run` reads no stdin and wants a `.go` file. It rebuilds the standard library into a fresh
+            // cache under HOME on every run, which takes a few seconds and over 100 MB for `net/http`.
+            Language::Go => (&["/usr/bin/sh", "-c", "cat > main.go && exec go run main.go"], "536870912"),
         };
         let mut child = Command::new("bwrap")
             .args([
@@ -51,12 +56,13 @@ impl Script {
                 "/lib64",
             ])
             .args(["--proc", "/proc", "--dev", "/dev"])
-            .args(["--size", "67108864", "--tmpfs", "/tmp", "--remount-ro", "/"])
+            .args(["--size", tmp_size, "--tmpfs", "/tmp", "--remount-ro", "/"])
             .args(["--clearenv", "--setenv", "PATH", "/usr/local/bin:/usr/bin"])
             .args([
                 "--setenv", "HOME", "/tmp", "--setenv", "LANG", "C.UTF-8", "--chdir", "/tmp",
             ])
-            .args(["--", program, "-"])
+            .arg("--")
+            .args(program)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -114,7 +120,7 @@ mod tests {
     use super::*;
 
     #[test]
-    #[ignore = "requires Bubblewrap with user namespaces and system Node.js and Python"]
+    #[ignore = "requires Bubblewrap with user namespaces and system Node.js, Python and Go"]
     fn both_runtimes_execute_in_isolated_temp_directories() {
         let python = Script {
             language: Language::Python,
@@ -143,7 +149,26 @@ console.log(21 * 2);
 "#
             .into(),
         };
-        for script in [python, javascript] {
+        let go = Script {
+            language: Language::Go,
+            source: r#"
+package main
+
+import (
+	"fmt"
+	"os"
+)
+
+func main() {
+	if _, err := os.Stat("/home"); err == nil {
+		panic("/home is visible")
+	}
+	fmt.Println(21 * 2)
+}
+"#
+            .into(),
+        };
+        for script in [python, javascript, go] {
             let (status, output) = futures::executor::block_on(script.run()).unwrap();
             assert!(status.success(), "{output}");
             assert_eq!(output, "42\n");

@@ -181,7 +181,7 @@ pub fn threshold() -> f32 {
 }
 
 pub fn set_threshold(percent: u32) {
-    THRESHOLD.store(percent.clamp(1, 99), Relaxed);
+    THRESHOLD.store(percent.min(99), Relaxed);
 }
 
 pub fn learn() -> bool {

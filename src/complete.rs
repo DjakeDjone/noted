@@ -106,6 +106,34 @@ pub fn suggest(before: &str, after: &str) -> oneshot::Receiver<Option<String>> {
     answer
 }
 
+/// The rest of a title being typed on a note's first line, `#` and maybe its start, without the model, which only
+/// guesses there (a README badge, someone's migration). First a title the user keeps writing with a date in it, for
+/// today, then an earlier title that starts the same, then today's date. `None` for any other line.
+pub fn title(line: &str, titles: &[String], today: &str) -> Option<String> {
+    let rest = line.strip_prefix('#')?.trim_start_matches('#');
+    let (gap, typed) = if rest.is_empty() { (" ", "") } else { ("", rest.strip_prefix(' ')?.trim_start()) };
+    let unused = |title: &String| !titles.contains(title);
+    let dated = titles.iter().filter_map(|title| Some(title.replace(date(title)?, today))).filter(unused);
+    let dated: Vec<_> = dated.collect();
+    // A typed start picks among the earlier titles too; nothing typed doesn't repeat one.
+    let earlier = titles.iter().filter(|_| !typed.is_empty()).cloned();
+    let mut candidates = dated.into_iter().chain(earlier).chain([today.to_string()]);
+    let starts = |title: &String| title.get(..typed.len()).is_some_and(|head| head.eq_ignore_ascii_case(typed));
+    let pick = candidates.find(|title| title.len() > typed.len() && starts(title))?;
+    Some(format!("{gap}{}", &pick[typed.len()..]))
+}
+
+/// The first date in `text` written as `2024-05-31`.
+fn date(text: &str) -> Option<&str> {
+    let shape = |ix: usize| {
+        text.get(ix..ix + 10).filter(|date| {
+            let dash = |at| at == 4 || at == 7;
+            date.bytes().enumerate().all(|(at, byte)| if dash(at) { byte == b'-' } else { byte.is_ascii_digit() })
+        })
+    };
+    (0..text.len()).find_map(shape)
+}
+
 /// Loads the model in the background, so the first suggestion doesn't wait for it.
 pub fn warm() {
     jobs();
@@ -284,9 +312,12 @@ fn run(inbox: mpsc::Receiver<Job>) {
     };
     WEIGHTS.set(refit(&read_feedback())).ok();
     let vocab = model.vocab();
-    let spaced = (0..vocab.n_tokens()).map(|token| vocab.token_to_piece(LlamaToken(token), false, None).first() == Some(&b' '));
-    let spaced = spaced.collect();
-    let mut engine = Engine { model: &model, ctx, batch: LlamaBatch::new(CONTEXT as usize, 2), cached: Vec::new(), spaced };
+    let piece = |token| vocab.token_to_piece(LlamaToken(token), false, None);
+    let spaced = (0..vocab.n_tokens()).map(|token| piece(token).first() == Some(&b' ')).collect();
+    let markup = (0..vocab.n_tokens()).map(|token| piece(token).iter().any(|byte| b"[]()<>/`".contains(byte)));
+    let markup = markup.collect();
+    let mut engine =
+        Engine { model: &model, ctx, batch: LlamaBatch::new(CONTEXT as usize, 2), cached: Vec::new(), spaced, markup };
     while let Ok(mut job) = inbox.recv() {
         while let Ok(newer) = inbox.try_recv() {
             job = newer;
@@ -311,6 +342,8 @@ struct Engine<'a> {
     cached: Vec<LlamaToken>,
     /// Which tokens start with a space.
     spaced: Vec<bool>,
+    /// Which tokens hold link, HTML, path or code characters.
+    markup: Vec<bool>,
 }
 
 impl Engine<'_> {
@@ -323,6 +356,8 @@ impl Engine<'_> {
         // (" the"): leave it out and start with a token that brings one. On held-out cases ending in a space this
         // shows 16 % instead of 11 % and saves 1.8x the characters.
         let heal = job.partial == " ";
+        // A heading goes on in words: in an empty note "#" would otherwise become a README badge.
+        let heading = job.line.trim_start().starts_with('#');
         let partial = if heal { Vec::new() } else { vocab.tokenize(job.partial.as_bytes(), false, false) };
         // Seq 0 leaves out the last stable token, so every request decodes something and has fresh logits.
         let keep = stable.len().saturating_sub(1);
@@ -362,7 +397,10 @@ impl Engine<'_> {
             }
             let logits = self.ctx.get_logits_ith(ix);
             // Log-probabilities are among the allowed tokens, so the first one's is given the typed space.
-            let allowed = |token: &usize| !(heal && step == 0) || self.spaced.get(*token) == Some(&true);
+            let allowed = |token: &usize| {
+                (!(heal && step == 0) || self.spaced.get(*token) == Some(&true))
+                    && !(heading && self.markup.get(*token) == Some(&true))
+            };
             let best = (0..logits.len()).filter(allowed).max_by(|&a, &b| logits[a].total_cmp(&logits[b]))?;
             let token = LlamaToken(best as i32);
             let top = logits[best];
@@ -430,6 +468,8 @@ mod tests {
         assert!(confident(&[-1.0, -2.0, -0.5], 0.1).is_some());
         assert!(confident(&[-1.0, -2.0, -0.5], 0.2).is_none());
         assert!(confident(&[], 0.1).is_none());
+        // Always: anything the model came up with.
+        assert!(confident(&[-1.0, -3.5, -0.05], 0.0).is_some());
     }
 
     #[test]
@@ -455,6 +495,28 @@ mod tests {
     }
 
     #[test]
+    fn suggests_titles() {
+        let titles = |names: &[&str]| names.iter().map(|name| name.to_string()).collect::<Vec<_>>();
+        let today = "2026-12-20";
+        let plain = titles(&["Python basics", "Prompts", "Readme"]);
+        assert_eq!(title("#", &plain, today).as_deref(), Some(" 2026-12-20"));
+        assert_eq!(title("# ", &plain, today).as_deref(), Some("2026-12-20"));
+        assert_eq!(title("# Pr", &plain, today).as_deref(), Some("ompts"));
+        assert_eq!(title("## py", &plain, today).as_deref(), Some("thon basics"));
+        assert_eq!(title("# Readme", &plain, today), None);
+        assert_eq!(title("# Zebra", &plain, today), None);
+        assert_eq!(title("#tag", &plain, today), None);
+        assert_eq!(title("- item", &plain, today), None);
+        let dated = titles(&["Standup 2026-12-19", "Readme"]);
+        assert_eq!(title("# ", &dated, today).as_deref(), Some("Standup 2026-12-20"));
+        assert_eq!(title("# R", &dated, today).as_deref(), Some("eadme"));
+        // Already written today.
+        let done = titles(&["Standup 2026-12-20", "Standup 2026-12-19"]);
+        assert_eq!(title("# ", &done, today).as_deref(), Some("2026-12-20"));
+        assert_eq!(date("Ünïcode 2026-01-02 x"), Some("2026-01-02"));
+    }
+
+    #[test]
     fn keeps_only_new_text() {
         assert_eq!(keep(" milk  ", "Buy", &[]).as_deref(), Some(" milk"));
         assert_eq!(keep("  ", "Buy", &[]), None);
@@ -466,7 +528,7 @@ mod tests {
     #[test]
     #[ignore]
     fn suggests() {
-        for before in ["# Einkaufsliste\n\n- Milch\n- Brot\n- ", "To install the package, run", "To install the package, run ", "To install the package, run `", "Meeting notes: we decided to "] {
+        for before in ["#", "# Einkaufsliste\n\n- Milch\n- Brot\n- ", "To install the package, run", "To install the package, run ", "To install the package, run `", "Meeting notes: we decided to "] {
             let start = std::time::Instant::now();
             let answer = futures::executor::block_on(suggest(before, "")).ok().flatten();
             println!("{before:?} -> {answer:?} ({:?})", start.elapsed());

@@ -16,6 +16,7 @@ mod palette;
 mod script;
 mod settings;
 mod syntax;
+mod table;
 mod theme;
 
 use editor::{Editor, EditorEvent};
@@ -24,7 +25,7 @@ use graph::{Graph, GraphEvent};
 use futures::{FutureExt, future::Shared};
 use gpui::{prelude::*, *};
 use icons::icon;
-use notes::{Entry, Note};
+use notes::{Entry, Note, Sort};
 use palette::{Current, Palette, PaletteEvent, opening};
 use settings::{Settings, SettingsEvent};
 use std::{
@@ -38,18 +39,72 @@ use theme::px;
 
 const SIDEBAR: f32 = 232.;
 const SAVE_DELAY: Duration = Duration::from_millis(500);
+/// How often to look whether another program changed the open note.
+const DISK_CHECK: Duration = Duration::from_secs(2);
 
 actions!(
     noted,
     [
         Quit, Save, SaveAs, NewNote, OpenPath, NextNote, PreviousNote, ToggleSidebar, TogglePalette, ToggleSettings, FindInNote, ReplaceInNote,
-        ZoomIn, ZoomOut, RenameNote, MoveNote, DeleteNote, TodaysNote, GoToHeading, ExportHtml, AddFolder, RemoveFolder, ToggleGraph
+        ZoomIn, ZoomOut, RenameNote, MoveNote, DeleteNote, TodaysNote, GoToHeading, ExportHtml, ExportPdf, AddFolder, RemoveFolder,
+        RevealNote, CollapseFolders, ExpandFolders, CloseMenu, ToggleGraph, TogglePin, NoteHistory
     ]
 );
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SortBy {
+    Name,
+    Modified,
+    Created,
+    /// Asks which property.
+    Property,
+}
+
+/// Orders the notes in each folder of the sidebar.
+#[derive(Clone, PartialEq, Action)]
+#[action(namespace = noted, no_json)]
+pub struct SortNotes(pub SortBy);
+
 type Saved = (Note, Result<Option<PathBuf>, String>);
 
-fn persist(mut note: Note, text: &str, draft: bool) -> Saved {
+/// What the name asked for in the menu is for.
+enum Question {
+    RenameNote,
+    RenameFolder(PathBuf),
+    NewNoteIn(PathBuf),
+    SortProperty,
+}
+
+/// A right-click menu, where the mouse was.
+struct Menu {
+    at: Point<Pixels>,
+    items: Vec<MenuItem>,
+}
+
+type Run = dyn Fn(&mut Workspace, &mut Window, &mut Context<Workspace>);
+
+struct MenuItem {
+    label: &'static str,
+    /// The shortcut, as shown.
+    keys: String,
+    /// Draws a line above, to set it apart from the items before.
+    apart: bool,
+    run: Rc<Run>,
+}
+
+/// A menu item that runs `run`, showing the shortcut of `action` if it has one.
+fn item(label: &'static str, action: Option<&dyn Action>, run: impl Fn(&mut Workspace, &mut Window, &mut Context<Workspace>) + 'static) -> MenuItem {
+    let keys = action
+        .and_then(|action| commands::all().into_iter().find(|command| command.action.partial_eq(action)))
+        .map_or(String::new(), |command| commands::labels(command.keys).join("+"));
+    MenuItem { label, keys, apart: false, run: Rc::new(run) }
+}
+
+fn persist(mut note: Note, text: &str, draft: bool, drafts: &Path) -> Saved {
+    // Keeping the version this one replaces is a safety net; failing to mustn't stop the save.
+    if !draft && let Some(old) = note.on_disk().filter(|old| old != text) {
+        notes::keep_version(drafts, &note.path, &old, false).ok();
+    }
     let result = if draft && text.trim().is_empty() {
         note.discard().map(|()| None)
     } else if draft {
@@ -75,10 +130,17 @@ struct Workspace {
     collapsed: HashSet<PathBuf>,
     /// Notes opened lately, the latest first.
     recent: Vec<PathBuf>,
+    /// Notes shown first in the sidebar, in the order they were pinned.
+    pinned: Vec<PathBuf>,
+    sort: Sort,
     /// The notes that link to this one.
     backlinks: Vec<Entry>,
     sidebar: bool,
     palette: Option<Entity<Palette>>,
+    /// What the palette's question is for, when it asks one.
+    question: Question,
+    menu: Option<Menu>,
+    menu_focus: FocusHandle,
     settings: Option<Entity<Settings>>,
     graph: Option<Entity<Graph>>,
     find: Option<Entity<Find>>,
@@ -101,6 +163,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Self {
         let (recent, folders) = (notes::recent(&drafts), notes::folders(&drafts));
+        let (pinned, sort) = (notes::pinned(&drafts), notes::sort(&drafts));
         // Not one from a folder taken out of the sidebar, which opening would add back.
         let listed = |path: &&PathBuf| path.starts_with(&drafts) || folders.iter().any(|folder| path.starts_with(folder));
         let path = path
@@ -114,6 +177,15 @@ impl Workspace {
                 this.refresh(cx);
             } else {
                 this.save(cx);
+            }
+        })
+        .detach();
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(DISK_CHECK).await;
+                if this.update(cx, |this, cx| this.check_disk(cx)).is_err() {
+                    break;
+                }
             }
         })
         .detach();
@@ -131,9 +203,14 @@ impl Workspace {
             entries: Vec::new(),
             collapsed: HashSet::new(),
             recent,
+            pinned,
+            sort,
             backlinks: Vec::new(),
             sidebar: true,
             palette: None,
+            question: Question::RenameNote,
+            menu: None,
+            menu_focus: cx.focus_handle(),
             settings: None,
             graph: None,
             find: None,
@@ -262,13 +339,13 @@ impl Workspace {
     }
 
     fn list_notes(&mut self, cx: &mut Context<Self>) {
-        let (drafts, folders) = (self.drafts.clone(), self.folders.clone());
+        let (drafts, folders, sort) = (self.drafts.clone(), self.folders.clone(), self.sort.clone());
         let note = (!self.is_draft()).then(|| self.note.path.clone());
         // Replacing the task cancels delivery of obsolete directory listings.
         self.listing = Some(cx.spawn(async move |this, cx| {
             let (entries, backlinks) = cx.background_spawn(async move {
                 let mut entries = notes::drafts(&drafts);
-                entries.extend(folders.iter().flat_map(|folder| notes::tree(folder)));
+                entries.extend(folders.iter().flat_map(|folder| notes::tree(folder, &sort)));
                 let backlinks = note.map_or_else(Vec::new, |note| notes::backlinks(&entries, &note));
                 (entries, backlinks)
             }).await;
@@ -305,13 +382,29 @@ impl Workspace {
     /// Picks up changes other programs made while the window was in the background.
     fn refresh(&mut self, cx: &mut Context<Self>) {
         self.list_notes(cx);
-        if self.writing.is_none() && !self.note.is_dirty(self.editor.read(cx).text())
-            && let Ok(Some(text)) = self.note.read()
-            && text != self.editor.read(cx).text()
-        {
-            self.editor.update(cx, |editor, cx| editor.reload(text, cx));
-        }
+        self.check_disk(cx);
         cx.notify();
+    }
+
+    /// Shows what another program wrote to the open note. With edits of our own not yet saved,
+    /// saving them now keeps that program's version as a separate note, and says so.
+    fn check_disk(&mut self, cx: &mut Context<Self>) {
+        if self.writing.is_some() {
+            return;
+        }
+        let Ok(Some(theirs)) = self.note.changed_elsewhere() else { return };
+        let text = self.editor.read(cx).text();
+        if theirs == text {
+            self.note.read().ok();
+        } else if self.note.is_dirty(text) {
+            self.save(cx);
+        } else if let Ok(Some(theirs)) = self.note.read() {
+            if !self.is_draft() {
+                notes::keep_version(&self.drafts, &self.note.path, text, false).ok();
+            }
+            self.editor.update(cx, |editor, cx| editor.reload(theirs, cx));
+            cx.notify();
+        }
     }
 
     fn schedule_save(&mut self, cx: &mut Context<Self>) {
@@ -329,8 +422,8 @@ impl Workspace {
         if !self.note.is_dirty(text) {
             return;
         }
-        let (note, text, draft) = (self.note.clone(), text.to_owned(), self.is_draft());
-        let job = cx.background_spawn(async move { persist(note, &text, draft) }).shared();
+        let (note, text, draft, drafts) = (self.note.clone(), text.to_owned(), self.is_draft(), self.drafts.clone());
+        let job = cx.background_spawn(async move { persist(note, &text, draft, &drafts) }).shared();
         self.writing = Some(job.clone());
         cx.spawn(async move |this, cx| {
             let saved = job.clone().await;
@@ -359,7 +452,7 @@ impl Workspace {
         if !self.note.is_dirty(text) {
             return true;
         }
-        let result = persist(self.note.clone(), text, self.is_draft());
+        let result = persist(self.note.clone(), text, self.is_draft(), &self.drafts);
         self.saved(result, cx)
     }
 
@@ -510,18 +603,311 @@ impl Workspace {
         self.close_palette(window, cx);
         let current = self.note.path.strip_prefix(&self.folder).unwrap_or(&self.note.path).with_extension("");
         let current = current.to_string_lossy().into_owned();
-        let palette = cx.new(|cx| Palette::ask("New name, or folder/name to move it", &current, window, cx));
+        self.ask(Question::RenameNote, "New name, or folder/name to move it", &current, window, cx);
+    }
+
+    fn ask(&mut self, question: Question, text: &'static str, answer: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.question = question;
+        let palette = cx.new(|cx| Palette::ask(text, answer, window, cx));
         self.show_palette(palette, window, cx);
     }
 
-    fn rename_to(&mut self, answer: &str, window: &mut Window, cx: &mut Context<Self>) {
+    fn answered(&mut self, answer: &str, window: &mut Window, cx: &mut Context<Self>) {
         let answer = answer.trim().trim_end_matches(".md");
         let plain = Path::new(answer).components().all(|part| matches!(part, Component::Normal(_)));
         if answer.is_empty() || !plain || answer.ends_with('/') {
             self.fail("Use a name, or folder/name".into());
             return cx.notify();
         }
-        self.move_to(notes::with_extension(self.folder.join(answer)), window, cx);
+        match std::mem::replace(&mut self.question, Question::RenameNote) {
+            Question::RenameNote => self.move_to(notes::with_extension(self.folder.join(answer)), window, cx),
+            Question::RenameFolder(from) if !answer.contains('/') => self.rename_folder(from, answer, window, cx),
+            Question::RenameFolder(_) => {
+                self.fail("Use a name without /; drag folders elsewhere in the file manager".into());
+                cx.notify();
+            }
+            Question::SortProperty => self.set_sort(Sort::Property(answer.to_string()), cx),
+            Question::NewNoteIn(folder) => {
+                let path = notes::with_extension(folder.join(answer));
+                let created = if path.exists() {
+                    Ok(())
+                } else {
+                    std::fs::create_dir_all(path.parent().unwrap_or(&folder)).and_then(|()| std::fs::write(&path, ""))
+                };
+                match created {
+                    Ok(()) => self.open(path, window, cx),
+                    Err(error) => {
+                        self.fail(format!("Can't create the note: {error}"));
+                        cx.notify();
+                    }
+                }
+            }
+        }
+    }
+
+    /// Renames a folder on disk, and follows it in the sidebar and the open note.
+    fn rename_folder(&mut self, from: PathBuf, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let to = from.with_file_name(name);
+        if to == from || !self.save(cx) {
+            return;
+        }
+        if let Err(error) = notes::rename(&from, &to) {
+            self.fail(format!("Can't rename: {error}"));
+            return cx.notify();
+        }
+        let moved = |path: &PathBuf| match path.strip_prefix(&from) {
+            Ok(rest) if rest.as_os_str().is_empty() => to.clone(),
+            Ok(rest) => to.join(rest),
+            Err(_) => path.clone(),
+        };
+        self.folders = self.folders.iter().map(moved).collect();
+        if let Err(error) = notes::save_folders(&self.drafts, &self.folders) {
+            self.fail(format!("Can't remember the new name for next time: {error}"));
+        }
+        self.collapsed = self.collapsed.iter().map(moved).collect();
+        self.recent = self.recent.iter().map(moved).collect();
+        self.pinned = self.pinned.iter().map(moved).collect();
+        self.save_pinned();
+        for entry in self.entries.iter().filter(|entry| entry.path.starts_with(&from)) {
+            if let Err(error) = notes::move_versions(&self.drafts, &entry.path, &moved(&entry.path)) {
+                self.error = Some(format!("Renamed, but the earlier versions of “{}” stay behind: {error}", entry.name).into());
+            }
+        }
+        self.folder = moved(&self.folder);
+        self.note.path = moved(&self.note.path);
+        let directory = self.directory();
+        self.editor.update(cx, |editor, _| {
+            editor.set_directory(directory);
+            editor.set_path(self.note.path.clone());
+        });
+        self.update_title(window, cx);
+        self.list_notes(cx);
+        cx.notify();
+    }
+
+    fn reveal_note(&mut self, _: &RevealNote, _: &mut Window, cx: &mut Context<Self>) {
+        cx.reveal_path(&self.note.path);
+    }
+
+    /// Folds every folder in the sidebar, or with `false` unfolds them all.
+    fn fold_all(&mut self, fold: bool, cx: &mut Context<Self>) {
+        self.collapsed.clear();
+        if fold {
+            self.collapsed.extend(self.folders.iter().cloned());
+            for entry in self.entries.iter().filter(|entry| !entry.draft) {
+                let parts: Vec<&str> = entry.folder.split('/').filter(|part| !part.is_empty()).collect();
+                self.collapsed.extend((1..=parts.len()).map(|n| entry.root.join(parts[..n].join("/"))));
+            }
+        }
+        cx.notify();
+    }
+
+    fn show_menu(&mut self, at: Point<Pixels>, items: Vec<MenuItem>, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_palette(window, cx);
+        self.menu = Some(Menu { at, items });
+        window.focus(&self.menu_focus);
+        cx.notify();
+    }
+
+    fn close_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.menu.take().is_some() {
+            window.focus(&self.editor.focus_handle(cx));
+            cx.notify();
+        }
+    }
+
+    /// What can be done to a note in the sidebar. Most commands act on the open note, so it opens first.
+    fn note_menu(path: PathBuf, pinned: bool) -> Vec<MenuItem> {
+        fn on(path: &Path, run: impl Fn(&mut Workspace, &mut Window, &mut Context<Workspace>) + 'static) -> impl Fn(&mut Workspace, &mut Window, &mut Context<Workspace>) + 'static {
+            let path = path.to_path_buf();
+            move |this, window, cx| {
+                if this.note.path != path {
+                    this.open(path.clone(), window, cx);
+                }
+                // Not if opening it failed.
+                if this.note.path == path {
+                    run(this, window, cx);
+                }
+            }
+        }
+        let mut delete = item("Delete…", Some(&DeleteNote), on(&path, |this, window, cx| this.delete_note(&DeleteNote, window, cx)));
+        delete.apart = true;
+        let pin = {
+            let path = path.clone();
+            item(if pinned { "Unpin" } else { "Pin to the top" }, Some(&TogglePin), move |this, _, cx| this.pin(path.clone(), cx))
+        };
+        vec![
+            pin,
+            item("Earlier versions…", Some(&NoteHistory), on(&path, |this, window, cx| this.note_history(&NoteHistory, window, cx))),
+            item("Rename…", Some(&RenameNote), on(&path, |this, window, cx| this.rename(&RenameNote, window, cx))),
+            item("Move to another folder…", Some(&MoveNote), on(&path, |this, window, cx| this.move_note(&MoveNote, window, cx))),
+            item("Export as HTML…", Some(&ExportHtml), on(&path, |this, window, cx| this.export_html(&ExportHtml, window, cx))),
+            item("Export as PDF…", Some(&ExportPdf), on(&path, |this, window, cx| this.export_pdf(&ExportPdf, window, cx))),
+            item("Show in file manager", Some(&RevealNote), move |_, _, cx| cx.reveal_path(&path)),
+            delete,
+        ]
+    }
+
+    /// What can be done to a folder in the sidebar; `top` for one of the sidebar's own.
+    fn folder_menu(path: PathBuf, top: bool) -> Vec<MenuItem> {
+        let name = path.file_name().map_or(String::new(), |name| name.to_string_lossy().into_owned());
+        let mut items = vec![
+            item("New note here…", None, {
+                let path = path.clone();
+                move |this, window, cx| this.ask(Question::NewNoteIn(path.clone()), "Name of the new note", "", window, cx)
+            }),
+            item("Rename folder…", None, {
+                let path = path.clone();
+                move |this, window, cx| this.ask(Question::RenameFolder(path.clone()), "New name of the folder", &name, window, cx)
+            }),
+            item("Show in file manager", None, {
+                let path = path.clone();
+                move |_, _, cx| cx.open_with_system(&path)
+            }),
+        ];
+        items.extend(Self::folders_menu());
+        if top {
+            let mut remove = item("Remove from sidebar", None, move |this, _, cx| this.hide_folder(&path, cx));
+            remove.apart = true;
+            items.push(remove);
+        }
+        items
+    }
+
+    /// The orders the notes can be in; the current one is ticked.
+    fn sort_menu(&self) -> Vec<MenuItem> {
+        let ticked = |sort: Sort, label: &'static str, ticked_label: &'static str| {
+            let shown = if std::mem::discriminant(&self.sort) == std::mem::discriminant(&sort) { ticked_label } else { label };
+            item(shown, None, move |this, _, cx| this.set_sort(sort.clone(), cx))
+        };
+        let mut items = vec![
+            ticked(Sort::Name, "Sort by name", "✓ Sort by name"),
+            ticked(Sort::Modified, "Sort by date modified", "✓ Sort by date modified"),
+            ticked(Sort::Created, "Sort by date created", "✓ Sort by date created"),
+        ];
+        let property = matches!(self.sort, Sort::Property(_));
+        items.push(item(if property { "✓ Sort by a property…" } else { "Sort by a property…" }, None, |this, window, cx| {
+            this.sort_notes(&SortNotes(SortBy::Property), window, cx)
+        }));
+        items[0].apart = true;
+        items
+    }
+
+    fn sort_notes(&mut self, action: &SortNotes, window: &mut Window, cx: &mut Context<Self>) {
+        let sort = match action.0 {
+            SortBy::Name => Sort::Name,
+            SortBy::Modified => Sort::Modified,
+            SortBy::Created => Sort::Created,
+            SortBy::Property => {
+                let current = if let Sort::Property(key) = &self.sort { key.clone() } else { String::new() };
+                return self.ask(Question::SortProperty, "Front matter property to sort by, as in due", &current, window, cx);
+            }
+        };
+        self.set_sort(sort, cx);
+    }
+
+    fn set_sort(&mut self, sort: Sort, cx: &mut Context<Self>) {
+        self.sort = sort;
+        if let Err(error) = notes::save_sort(&self.drafts, &self.sort) {
+            self.fail(format!("Can't remember the order for next time: {error}"));
+        }
+        self.list_notes(cx);
+        cx.notify();
+    }
+
+    /// Pins the note to the top of the sidebar, or unpins it.
+    fn pin(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        match self.pinned.iter().position(|pinned| *pinned == path) {
+            Some(at) => {
+                self.pinned.remove(at);
+            }
+            None => self.pinned.push(path),
+        }
+        self.save_pinned();
+        cx.notify();
+    }
+
+    fn save_pinned(&mut self) {
+        if let Err(error) = notes::save_pinned(&self.drafts, &self.pinned) {
+            self.fail(format!("Can't remember the pinned notes for next time: {error}"));
+        }
+    }
+
+    /// Lists the open note's earlier versions to restore one.
+    fn note_history(&mut self, _: &NoteHistory, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_palette(window, cx);
+        self.save(cx);
+        let versions = notes::versions(&self.drafts, &self.note.path).into_iter().map(|(time, path)| (notes::when(time), path)).collect();
+        let palette = cx.new(|cx| Palette::versions(versions, window, cx));
+        self.show_palette(palette, window, cx);
+    }
+
+    /// Puts an earlier version in place as one undo step, after keeping the current one.
+    fn restore(&mut self, version: &Path, cx: &mut Context<Self>) {
+        let restored = std::fs::read_to_string(version).and_then(|text| {
+            notes::keep_version(&self.drafts, &self.note.path, self.editor.read(cx).text(), true)?;
+            Ok(text)
+        });
+        match restored {
+            Ok(text) => self.editor.update(cx, |editor, cx| editor.reload(text, cx)),
+            Err(error) => self.fail(format!("Can't restore that version: {error}")),
+        }
+        cx.notify();
+    }
+
+    /// What can be done to the sidebar's folders as a whole.
+    fn folders_menu() -> Vec<MenuItem> {
+        let mut collapse = item("Collapse all", Some(&CollapseFolders), |this, _, cx| this.fold_all(true, cx));
+        collapse.apart = true;
+        vec![
+            collapse,
+            item("Expand all", Some(&ExpandFolders), |this, _, cx| this.fold_all(false, cx)),
+        ]
+    }
+
+    fn render_menu(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let menu = self.menu.as_ref()?;
+        let items = menu.items.iter().enumerate().map(|(ix, item)| {
+            let run = item.run.clone();
+            div()
+                .when(item.apart && ix > 0, |this| this.mt(px(4.)).pt(px(4.)).border_t_1().border_color(theme::border()))
+                .child(
+                    div()
+                        .id(("menu-item", ix))
+                        .h(px(30.))
+                        .px(px(10.))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(24.))
+                        .rounded(px(5.))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(theme::raised()).text_color(theme::heading()))
+                        .child(item.label)
+                        .child(div().text_size(px(12.)).text_color(theme::muted()).child(item.keys.clone()))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.close_menu(window, cx);
+                            run(this, window, cx);
+                        })),
+                )
+        });
+        let popup = div()
+            .occlude()
+            .track_focus(&self.menu_focus)
+            .key_context("Menu")
+            .on_action(cx.listener(|this, _: &CloseMenu, window, cx| this.close_menu(window, cx)))
+            .on_mouse_down_out(cx.listener(|this, _, window, cx| this.close_menu(window, cx)))
+            .min_w(px(220.))
+            .p(px(4.))
+            .text_size(px(13.5))
+            .text_color(theme::text())
+            .rounded(px(8.))
+            .border_1()
+            .border_color(theme::outline())
+            .bg(theme::surface())
+            .shadow_lg()
+            .children(items);
+        Some(deferred(anchored().position(menu.at).snap_to_window_with_margin(px(8.)).child(popup)))
     }
 
     /// Picks another folder for the note. A draft is saved there instead.
@@ -548,24 +934,39 @@ impl Workspace {
         if to == from || !self.save(cx) {
             return;
         }
+        let parent = |path: &Path| path.parent().map(Path::to_path_buf).unwrap_or_default();
+        let root = self.folders.iter().filter(|folder| to.starts_with(folder)).max_by_key(|folder| folder.as_os_str().len()).cloned();
+        let root = root.unwrap_or_else(|| parent(&to));
+        // Links are changed as found before the move, while they still lead to the note.
+        let mut relinked = Vec::new();
+        for entry in &self.entries {
+            let mut note = Note::new(entry.path.clone());
+            let Ok(Some(text)) = note.read() else { continue };
+            let (folder, own) = (parent(&entry.path), entry.path == from);
+            let new_folder = if own { parent(&to) } else { folder.clone() };
+            if let Some(text) = notes::relink(&text, &folder, &new_folder, &self.entries, &from, &to, &root) {
+                relinked.push((note, text, own));
+            }
+        }
         if let Err(error) = notes::rename(&from, &to) {
             self.fail(format!("Can't rename: {error}"));
             return cx.notify();
         }
-        let (old, new) = (notes::name(&from), notes::name(&to));
+        let old = notes::name(&from);
         let mut stale = 0;
-        if old != new {
-            let others = self.entries.iter().map(|entry| entry.path.clone()).filter(|path| *path != from);
-            for path in others.chain([to.clone()]) {
-                let mut note = Note::new(path);
-                if let Ok(Some(text)) = note.read()
-                    && let Some(text) = notes::relink(&text, &old, &new)
-                    && note.write(&text).is_err()
-                {
-                    stale += 1;
-                }
+        for (mut note, text, own) in relinked {
+            if own {
+                note.path = to.clone();
+            }
+            if note.write(&text).is_err() {
+                stale += 1;
             }
         }
+        if let Some(pinned) = self.pinned.iter_mut().find(|pinned| **pinned == from) {
+            *pinned = to.clone();
+            self.save_pinned();
+        }
+        let versions = notes::move_versions(&self.drafts, &from, &to);
         let mut note = Note::new(to);
         let text = note.read();
         self.note = note;
@@ -583,6 +984,9 @@ impl Workspace {
         self.recent.retain(|path| *path != from);
         notes::opened(&mut self.recent, &self.note.path, &self.drafts);
         self.error = (stale > 0).then(|| format!("Renamed, but {stale} notes still link to “{old}”").into());
+        if let Err(error) = versions {
+            self.fail(format!("Renamed, but its earlier versions stay behind: {error}"));
+        }
         self.update_title(window, cx);
         self.list_notes(cx);
         cx.notify();
@@ -624,6 +1028,10 @@ impl Workspace {
         let at = self.entries.iter().position(|entry| entry.path == path);
         self.entries.retain(|entry| entry.path != path);
         self.recent.retain(|other| *other != path);
+        if self.pinned.contains(&path) {
+            self.pinned.retain(|other| *other != path);
+            self.save_pinned();
+        }
         let next = at.and_then(|at| self.entries.get(at).or_else(|| self.entries.get(at.checked_sub(1)?)));
         let next = next.map_or_else(|| notes::new_draft(&self.drafts), |entry| entry.path.clone());
         self.open(next, window, cx);
@@ -648,6 +1056,32 @@ impl Workspace {
         self.when_picked(answer, window, cx, move |this, path, _, cx| match std::fs::write(&path, page) {
             Ok(()) => cx.open_with_system(&path),
             Err(error) => this.fail(format!("Can't export: {error}")),
+        });
+    }
+
+    /// Prints the note's web page to a PDF in the background and opens it.
+    fn export_pdf(&mut self, _: &ExportPdf, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_palette(window, cx);
+        let title = self.title(cx);
+        let suggestion = format!("{}.pdf", notes::file_name(&title).trim_end_matches(".md"));
+        let answer = cx.prompt_for_new_path(&self.directory(), Some(&suggestion));
+        let page = export::html(&title, self.editor.read(cx).text());
+        // Images sit beside the note, drafts included.
+        let folder = self.note.path.parent().map(Path::to_path_buf).unwrap_or_default();
+        self.when_picked(answer, window, cx, move |_, path: PathBuf, _, cx| {
+            let printed = cx.background_spawn(async move { export::pdf(page, &folder, &path).await.map(|()| path) });
+            cx.spawn(async move |this, cx| {
+                let printed = printed.await;
+                this.update(cx, |this, cx| {
+                    match printed {
+                        Ok(path) => cx.open_with_system(&path),
+                        Err(error) => this.fail(format!("Can't export: {error}")),
+                    }
+                    cx.notify();
+                })
+                .ok();
+            })
+            .detach();
         });
     }
 
@@ -734,7 +1168,11 @@ impl Workspace {
             }
             PaletteEvent::Answer(answer) => {
                 this.close_palette(window, cx);
-                this.rename_to(answer, window, cx);
+                this.answered(answer, window, cx);
+            }
+            PaletteEvent::Restore(version) => {
+                this.close_palette(window, cx);
+                this.restore(version, cx);
             }
         })
         .detach();
@@ -846,6 +1284,11 @@ impl Workspace {
         let drafts = self.entries.partition_point(|entry| entry.draft);
         let notes = self.entries.len() - drafts;
         let mut rows = Vec::new();
+        let pinned: Vec<usize> = self.pinned.iter().filter_map(|path| self.entries.iter().position(|entry| entry.path == *path)).collect();
+        if !pinned.is_empty() {
+            rows.push(Row::Heading("PINNED", pinned.len()));
+            rows.extend(pinned.into_iter().map(Row::Pinned));
+        }
         if drafts > 0 {
             rows.push(Row::Heading("DRAFTS", drafts));
             rows.extend((0..drafts).map(|ix| Row::Entry { ix, depth: 0 }));
@@ -897,6 +1340,10 @@ impl Workspace {
                             })),
                     )
                 })
+                .on_mouse_down(MouseButton::Right, cx.listener({
+                    let path = path.clone();
+                    move |this, event: &MouseDownEvent, window, cx| this.show_menu(event.position, Self::folder_menu(path.clone(), depth == 0), window, cx)
+                }))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     if !this.collapsed.remove(&path) {
                         this.collapsed.insert(path.clone());
@@ -954,14 +1401,22 @@ impl Workspace {
                 .map(|row| match &rows[row] {
                     Row::Heading(name, count) => render_heading(name, *count)
                         .when(*name == "NOTES", |heading| {
-                            heading.child(
-                                row_button("add-folder", "plus")
-                                    .on_click(cx.listener(|this, _, window, cx| this.add_folder(&AddFolder, window, cx))),
-                            )
+                            heading
+                                .child(
+                                    row_button("add-folder", "plus")
+                                        .on_click(cx.listener(|this, _, window, cx| this.add_folder(&AddFolder, window, cx))),
+                                )
+                                .on_mouse_down(MouseButton::Right, cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                                    let mut items = vec![item("Add folder…", Some(&AddFolder), |this, window, cx| this.add_folder(&AddFolder, window, cx))];
+                                    items.extend(Self::folders_menu());
+                                    items.extend(this.sort_menu());
+                                    this.show_menu(event.position, items, window, cx);
+                                }))
                         })
                         .into_any_element(),
                     Row::Folder { path, depth } => this.render_folder(path, *depth, cx).into_any_element(),
-                    Row::Entry { ix, depth } => this.render_entry(*ix, *depth, cx).into_any_element(),
+                    Row::Entry { ix, depth } => this.render_entry(*ix, *depth, false, cx).into_any_element(),
+                    Row::Pinned(ix) => this.render_entry(*ix, 0, true, cx).into_any_element(),
                 })
                 .collect::<Vec<_>>()
         });
@@ -1035,17 +1490,24 @@ impl Workspace {
             )
     }
 
-    fn render_entry(&self, ix: usize, depth: usize, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    /// A note's row; `pinned` for its copy among the pinned notes.
+    fn render_entry(&self, ix: usize, depth: usize, pinned: bool, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let Entry { path, name, draft, .. } = self.entries[ix].clone();
         let active = path == self.note.path;
         let name = if active { self.title(cx) } else { name };
-        let glyph = icon(if draft { "draft" } else { "note" }, 16.);
+        let glyph = icon(if pinned { "pin" } else if draft { "draft" } else { "note" }, 16.);
+        let is_pinned = self.pinned.contains(&path);
+        let id = if pinned { ElementId::from(("pinned", ix)) } else { ElementId::from(ix) };
         div().h(px(36.)).w_full().child(
-            tree_row(ix, depth)
+            tree_row(id, depth)
                 .when(active, |this| this.bg(theme::active()).text_color(theme::heading()).font_weight(FontWeight::SEMIBOLD))
                 .when(!active, |this| this.hover(|style| style.bg(theme::hover()).text_color(theme::text())))
                 .child(glyph.text_color(if active { theme::accent() } else { theme::muted() }))
                 .child(div().flex_1().min_w_0().truncate().child(name))
+                .on_mouse_down(MouseButton::Right, cx.listener({
+                    let path = path.clone();
+                    move |this, event: &MouseDownEvent, window, cx| this.show_menu(event.position, Self::note_menu(path.clone(), is_pinned), window, cx)
+                }))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.open(path.clone(), window, cx)
                 })),
@@ -1059,6 +1521,8 @@ enum Row {
     Folder { path: PathBuf, depth: usize },
     /// A note, by its index in the entries.
     Entry { ix: usize, depth: usize },
+    /// A pinned note, again at the top.
+    Pinned(usize),
 }
 
 /// A note or folder in the sidebar, indented by how deep it is.
@@ -1158,6 +1622,13 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::delete_note))
             .on_action(cx.listener(Self::todays_note))
             .on_action(cx.listener(Self::export_html))
+            .on_action(cx.listener(Self::export_pdf))
+            .on_action(cx.listener(Self::reveal_note))
+            .on_action(cx.listener(|this, _: &TogglePin, _, cx| this.pin(this.note.path.clone(), cx)))
+            .on_action(cx.listener(Self::note_history))
+            .on_action(cx.listener(Self::sort_notes))
+            .on_action(cx.listener(|this, _: &CollapseFolders, _, cx| this.fold_all(true, cx)))
+            .on_action(cx.listener(|this, _: &ExpandFolders, _, cx| this.fold_all(false, cx)))
             .on_action(cx.listener(|this, _: &GoToHeading, window, cx| {
                 this.close_palette(window, cx);
                 this.open_palette("@", window, cx);
@@ -1205,6 +1676,7 @@ impl Render for Workspace {
                     .children(self.find.clone()),
             )
             .children(self.palette.clone())
+            .children(self.render_menu(cx))
     }
 }
 
@@ -1462,6 +1934,7 @@ mod tests {
                         super::Row::Heading(name, _) => name.to_string(),
                         super::Row::Folder { path, .. } => format!("{}/", path.file_name().unwrap().to_string_lossy()),
                         super::Row::Entry { ix, .. } => this.entries[*ix].name.clone(),
+                        super::Row::Pinned(ix) => format!("*{}", this.entries[*ix].name),
                     })
                     .collect();
                 (this.note.name(), links, rows)
@@ -1493,7 +1966,8 @@ mod tests {
         cx.simulate_keystrokes("enter");
         cx.run_until_parked();
         assert!(folder.join("Work/Goals.md").is_file());
-        assert_eq!(state(cx).1, ["Ref"]);
+        assert_eq!(state(cx).1, ["Other", "Ref"]);
+        assert_eq!(fs::read_to_string(folder.join("Other.md")).unwrap(), "[p](Work/Goals.md)");
 
         // @ lists the headings; # finds tags.
         cx.simulate_keystrokes("secondary-g");
@@ -1536,6 +2010,7 @@ mod tests {
                         super::Row::Heading(name, _) => name.to_string(),
                         super::Row::Folder { path, depth } => format!("{depth}{}/", path.file_name().unwrap().to_string_lossy()),
                         super::Row::Entry { ix, depth } => format!("{depth}{}", this.entries[*ix].name),
+                        super::Row::Pinned(ix) => format!("*{}", this.entries[*ix].name),
                     })
                     .collect::<Vec<_>>()
             })
@@ -1563,6 +2038,120 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(rows(&workspace, cx), ["DRAFTS", "0Untitled", "NOTES", "0Alpha/", "1One", "0Beta/", "1Sub/", "2Two"]);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui::test]
+    fn the_sidebar_menus_rename_folders_add_notes_and_fold(cx: &mut TestAppContext) {
+        let root = temp("menus");
+        fs::create_dir_all(root.join("Work")).unwrap();
+        fs::write(root.join("Work/Plan.md"), "plan").unwrap();
+        let (workspace, cx) = cx.add_window_view(|window, cx| {
+            commands::bind_keys(cx);
+            Workspace::new(Some(root.clone()), Some(root.join("Work/Plan.md")), root.join("data/drafts"), window, cx)
+        });
+        cx.run_until_parked();
+        let run = |items: Vec<super::MenuItem>, label: &str, cx: &mut gpui::VisualTestContext| {
+            let item = items.into_iter().find(|item| item.label == label).unwrap();
+            workspace.update_in(cx, |this, window, cx| {
+                (item.run)(this, window, cx);
+            });
+            cx.run_until_parked();
+        };
+
+        run(Workspace::folder_menu(root.join("Work"), false), "Rename folder…", cx);
+        cx.simulate_keystrokes("secondary-a");
+        cx.simulate_input("Jobs");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert!(root.join("Jobs/Plan.md").is_file() && !root.join("Work").exists());
+        assert_eq!(workspace.read_with(cx, |this, _| this.note.path.clone()), root.join("Jobs/Plan.md"));
+
+        run(Workspace::folder_menu(root.clone(), true), "New note here…", cx);
+        cx.simulate_input("Idea");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert!(root.join("Idea.md").is_file());
+        assert_eq!(workspace.read_with(cx, |this, _| this.note.path.clone()), root.join("Idea.md"));
+
+        run(Workspace::folders_menu(), "Collapse all", cx);
+        assert_eq!(workspace.read_with(cx, |this, _| this.sidebar_rows().len()), 2); // NOTES and the folder
+        cx.simulate_keystrokes("secondary-shift-e");
+        assert_eq!(workspace.read_with(cx, |this, _| this.sidebar_rows().len()), 5);
+
+        // Escape closes the menu; items show their shortcuts.
+        workspace.update_in(cx, |this, window, cx| this.show_menu(Default::default(), Workspace::folders_menu(), window, cx));
+        cx.run_until_parked();
+        cx.simulate_keystrokes("escape");
+        assert!(workspace.read_with(cx, |this, _| this.menu.is_none()));
+        assert!(!Workspace::note_menu(root.join("Idea.md"), false)[0].keys.is_empty());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui::test]
+    fn pins_sorts_follows_the_disk_and_restores_versions(cx: &mut TestAppContext) {
+        use super::{NoteHistory, Sort, notes};
+        let folder = temp("pins");
+        let drafts = temp("pins-data").join("drafts");
+        fs::write(folder.join("a.md"), "---\ndue: 2025\n---\nA").unwrap();
+        fs::write(folder.join("b.md"), "B").unwrap();
+        fs::write(folder.join("c.md"), "---\ndue: 2024\n---\nC").unwrap();
+        let b = folder.join("b.md");
+        let (workspace, cx) = cx.add_window_view(|window, cx| {
+            commands::bind_keys(cx);
+            Workspace::new(Some(folder.clone()), Some(b.clone()), drafts.clone(), window, cx)
+        });
+        cx.run_until_parked();
+        let rows = |cx: &mut gpui::VisualTestContext| {
+            workspace.read_with(cx, |this, _| {
+                this.sidebar_rows()
+                    .iter()
+                    .map(|row| match row {
+                        super::Row::Heading(name, _) => name.to_string(),
+                        super::Row::Folder { .. } => "/".into(),
+                        super::Row::Entry { ix, .. } => this.entries[*ix].name.clone(),
+                        super::Row::Pinned(ix) => format!("*{}", this.entries[*ix].name),
+                    })
+                    .collect::<Vec<_>>()
+            })
+        };
+        cx.simulate_keystrokes("secondary-shift-p");
+        workspace.update(cx, |this, cx| this.set_sort(Sort::Property("due".into()), cx));
+        cx.run_until_parked();
+        assert_eq!(rows(cx), ["PINNED", "*b", "NOTES", "/", "c", "a", "b"]);
+        assert_eq!(notes::pinned(&drafts), std::slice::from_ref(&b));
+        assert_eq!(notes::sort(&drafts), Sort::Property("due".into()));
+
+        // Another program's change shows up without switching notes, and the version before is kept.
+        let text = |cx: &mut gpui::VisualTestContext| workspace.read_with(cx, |this, cx| this.editor.read(cx).text().to_string());
+        fs::write(&b, "B changed").unwrap();
+        cx.executor().advance_clock(super::DISK_CHECK);
+        cx.run_until_parked();
+        assert_eq!(text(cx), "B changed");
+        assert_eq!(notes::versions(&drafts, &b).len(), 1);
+
+        // Restoring it keeps the current version first; Ctrl+Z takes it back.
+        workspace.update_in(cx, |this, window, cx| this.note_history(&NoteHistory, window, cx));
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert_eq!(text(cx), "B");
+        assert_eq!(notes::versions(&drafts, &b).len(), 2);
+        cx.executor().advance_clock(super::SAVE_DELAY);
+        cx.run_until_parked();
+        assert_eq!(fs::read_to_string(&b).unwrap(), "B");
+        cx.simulate_keystrokes("secondary-z");
+        assert_eq!(text(cx), "B changed");
+
+        // With edits not saved yet, their version is kept as a separate note.
+        cx.simulate_input("!");
+        fs::write(&b, "theirs").unwrap();
+        cx.executor().advance_clock(super::DISK_CHECK);
+        cx.run_until_parked();
+        let mine = text(cx);
+        assert!(mine.contains('!'), "{mine}");
+        assert_eq!(fs::read_to_string(&b).unwrap(), mine);
+        assert_eq!(fs::read_to_string(folder.join("b (conflict 1).md")).unwrap(), "theirs");
+        fs::remove_dir_all(folder).unwrap();
+        fs::remove_dir_all(drafts.parent().unwrap()).unwrap();
     }
 
     #[gpui::test]

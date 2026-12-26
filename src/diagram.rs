@@ -85,6 +85,15 @@ fn draw(src: &str, palette: [u32; 8]) -> Option<Drawn> {
     Some(Drawn::Picture(Arc::new(RenderImage::new([Frame::new(buffer)])), shown))
 }
 
+/// The diagram as SVG for an exported page, in mermaid's light colors, or `None` if it doesn't parse.
+// shortcut: flowcharts lose boxes dragged in the editor (`%% layout:`), draw `Graph` as SVG if that matters.
+pub fn svg(src: &str) -> Option<String> {
+    let parsed = mermaid_rs_renderer::parse_mermaid_strict(src).ok()?;
+    let (theme, config) = (Theme::modern(), mermaid_rs_renderer::LayoutConfig::default());
+    let layout = mermaid_rs_renderer::compute_layout(&parsed.graph, &theme, &config);
+    Some(mermaid_rs_renderer::render_svg(&layout, &theme, &config))
+}
+
 fn mermaid_theme([background, surface, raised, outline, text, muted, accent, soft]: [u32; 8]) -> Theme {
     let hex = |color: u32| format!("#{:06x}", color >> 8);
     let dark = [24, 16, 8].iter().map(|shift| (background >> shift) & 0xff).sum::<u32>() < 3 * 0x80;

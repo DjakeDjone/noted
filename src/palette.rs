@@ -1,11 +1,13 @@
 //! The Ctrl+K menu: finds notes and commands by name, commands by their keys, with a leading
-//! `%` lines in any note, with `#` tagged lines, and with `@` the open note's headings. It also
-//! asks for a note's new name.
+//! `%` lines in any note, with `#` tagged lines, and with `@` the open note's headings. A `%` or
+//! `#` search can stay `in:` a folder, and `%` takes a `/regex/` and front matter `[key:value]`.
+//! It also asks for a note's new name, and lists a note's earlier versions.
 
 use crate::{
     TogglePalette,
     commands::{self, Command},
     editor::{Editor, EditorEvent},
+    markdown::{self, Property},
     notes::{Entry, Note},
     theme::{self, px},
 };
@@ -40,6 +42,8 @@ pub enum PaletteEvent {
     Run(Box<dyn Action>),
     /// What was typed when the menu asked for something.
     Answer(String),
+    /// An earlier version of the open note was picked.
+    Restore(PathBuf),
 }
 
 /// A heading of the open note.
@@ -60,6 +64,8 @@ pub struct Current {
 enum Item {
     Note(Entry),
     Command(Command),
+    /// An earlier version of the open note: when it was kept, and its file.
+    Version(String, PathBuf),
 }
 
 enum Target {
@@ -81,6 +87,67 @@ struct Body {
     note: usize,
     text: String,
     lower: String,
+    /// Its sidebar folder's name and its subfolder, lowercase, as in `notes/work/2024`.
+    folder: String,
+    properties: Vec<Property>,
+}
+
+impl Body {
+    fn new(note: usize, text: String, folder: String) -> Self {
+        let properties = markdown::front_matter(&text).map(|(_, properties)| properties).unwrap_or_default();
+        Self { note, lower: lowercase(&text), text, folder, properties }
+    }
+}
+
+/// What a `%` or `#` search asks for besides its words.
+#[derive(Default)]
+struct Filter {
+    /// From `in:folder`: the start of the note's folder, either within its sidebar folder or with that.
+    folder: Option<String>,
+    /// From `[key]` and `[key:value]`, lowercase.
+    properties: Vec<(String, Option<String>)>,
+    /// From a query written `/like this/`; `Err` if it isn't a valid pattern.
+    regex: Option<Result<regex::Regex, regex::Error>>,
+}
+
+impl Filter {
+    /// Splits off what isn't words to find, and returns the words.
+    fn parse(query: &str) -> (Self, String) {
+        let mut filter = Self::default();
+        let mut words = Vec::new();
+        for word in query.split_whitespace() {
+            if let Some(folder) = word.strip_prefix("in:").filter(|folder| !folder.is_empty()) {
+                filter.folder = Some(lowercase(folder.trim_matches('/')));
+            } else if let Some(property) = word.strip_prefix('[').and_then(|word| word.strip_suffix(']')).filter(|word| !word.is_empty()) {
+                let (key, value) = property.split_once(':').map_or((property, None), |(key, value)| (key, Some(lowercase(value))));
+                filter.properties.push((lowercase(key), value.filter(|value| !value.is_empty())));
+            } else {
+                words.push(word);
+            }
+        }
+        let words = words.join(" ");
+        if let Some(pattern) = words.strip_prefix('/').and_then(|words| words.strip_suffix('/')).filter(|pattern| !pattern.is_empty()) {
+            filter.regex = Some(regex::RegexBuilder::new(pattern).case_insensitive(true).multi_line(true).build());
+            return (filter, String::new());
+        }
+        (filter, words)
+    }
+
+    fn allows(&self, body: &Body) -> bool {
+        let in_folder = |folder: &str| {
+            let inner = body.folder.split_once('/').map_or("", |(_, inner)| inner);
+            [body.folder.as_str(), inner].iter().any(|path| *path == folder || path.starts_with(&format!("{folder}/")))
+        };
+        self.folder.as_deref().is_none_or(in_folder) && self.properties.iter().all(|wanted| property(body, wanted).is_some())
+    }
+}
+
+/// The note's property `key`, with a value that contains `value` if one is given, ignoring case.
+fn property<'a>(body: &'a Body, (key, value): &(String, Option<String>)) -> Option<&'a Property> {
+    body.properties.iter().find(|property| {
+        lowercase(&property.key) == *key
+            && value.as_ref().is_none_or(|value| property.values.iter().any(|have| lowercase(have).contains(value.as_str())))
+    })
 }
 
 pub struct Palette {
@@ -95,6 +162,8 @@ pub struct Palette {
     current: Current,
     /// Set when the menu asks for text instead of searching.
     asking: Option<&'static str>,
+    /// Set when it lists earlier versions instead of notes and commands.
+    versions: bool,
 }
 
 impl Palette {
@@ -103,6 +172,16 @@ impl Palette {
         let mut this = Self::with_input(placeholder, current, window, cx);
         this.set_notes(notes, cx);
         this.input.update(cx, |input, cx| input.replace_selection(query, cx));
+        this
+    }
+
+    /// Lists the open note's earlier versions, by when they were kept, the newest first.
+    pub fn versions(versions: Vec<(String, PathBuf)>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let current = Current { path: PathBuf::new(), recent: Vec::new(), headings: Vec::new() };
+        let mut this = Self::with_input("Earlier versions of this note", current, window, cx);
+        this.versions = true;
+        this.items = versions.into_iter().map(|(when, path)| Item::Version(when, path)).collect();
+        this.search(cx);
         this
     }
 
@@ -129,10 +208,14 @@ impl Palette {
             scroll: UniformListScrollHandle::new(),
             current,
             asking: None,
+            versions: false,
         }
     }
 
     pub fn set_notes(&mut self, notes: &[Entry], cx: &mut Context<Self>) {
+        if self.versions {
+            return;
+        }
         self.reading = None;
         self.bodies = None;
         self.items = notes.iter().cloned().map(Item::Note).chain(commands::all().into_iter().map(Item::Command)).collect();
@@ -166,8 +249,11 @@ impl Palette {
             };
             if self.bodies.is_none() && self.reading.is_none() {
                 let paths = self.items.iter().filter_map(|item| match item {
-                    Item::Note(entry) => Some(entry.path.clone()),
-                    Item::Command(_) => None,
+                    Item::Note(entry) => {
+                        let root = entry.root.file_name().map_or(String::new(), |name| name.to_string_lossy().into_owned());
+                        Some((entry.path.clone(), lowercase(&format!("{root}/{}", entry.folder))))
+                    }
+                    Item::Command(_) | Item::Version(..) => None,
                 }).collect();
                 self.reading = Some(cx.spawn(async move |this, cx| {
                     let bodies = cx.background_spawn(async move { read(paths) }).await;
@@ -191,6 +277,7 @@ impl Palette {
                     Item::Command(command) => fuzzy(&query, command.name).or_else(|| {
                         matches_keys(&query, command.keys).then_some((0, Vec::new()))
                     }),
+                    Item::Version(when, _) => fuzzy(&query, when),
                 };
                 found.map(|(score, positions)| Match { target: Target::Item(item), score, positions })
             })
@@ -202,6 +289,7 @@ impl Palette {
                 Item::Note(note) if note.path == self.current.path => recent.len() + 1,
                 Item::Note(note) => recent.iter().position(|path| *path == note.path).unwrap_or(recent.len()),
                 Item::Command(_) => recent.len() + 2,
+                Item::Version(..) => *item,
             },
             _ => 0,
         };
@@ -237,6 +325,7 @@ impl Palette {
             Target::Item(item) => match &self.items[*item] {
                 Item::Note(note) => PaletteEvent::Open(note.path.clone()),
                 Item::Command(command) => PaletteEvent::Run(command.action.boxed_clone()),
+                Item::Version(_, path) => PaletteEvent::Restore(path.clone()),
             },
         });
     }
@@ -244,7 +333,7 @@ impl Palette {
     fn note(&self, item: usize) -> &Entry {
         match &self.items[item] {
             Item::Note(note) => note,
-            Item::Command(_) => unreachable!("bodies only come from notes"),
+            Item::Command(_) | Item::Version(..) => unreachable!("bodies only come from notes"),
         }
     }
 
@@ -268,6 +357,7 @@ impl Palette {
                     let kind = if note.draft { "Draft" } else if note.folder.is_empty() { "Note" } else { &note.folder };
                     (note.name.clone(), muted().max_w(px(200.)).truncate().child(kind.to_string()))
                 }
+                Item::Version(when, _) => (when.clone(), muted().child("Enter to restore")),
                 Item::Command(command) => (
                     command.name.to_string(),
                     div().flex().gap(px(4.)).children(commands::labels(command.keys).into_iter().map(|key| {
@@ -382,8 +472,10 @@ impl Render for Palette {
                                 .text_color(theme::muted())
                                 .child(match query.chars().next() {
                                     _ if self.asking.is_some() => "Enter to confirm, Escape to cancel",
+                                    _ if self.versions && self.items.is_empty() => "No earlier versions yet: one is kept every ten minutes as you write",
                                     _ if reading => "Reading notes…",
-                                    Some('%') if query[1..].trim().is_empty() => "Type words to find in your notes",
+                                    Some('%') if query[1..].trim().is_empty() => "Type words, a /regex/, in:folder or [property:value]",
+                                    Some('%') if matches!(Filter::parse(&query[1..]).0.regex, Some(Err(_))) => "That /regex/ isn't valid",
                                     Some('#') => "No notes have that tag",
                                     Some('@') if self.current.headings.is_empty() => "This note has no headings",
                                     _ => "Nothing found",
@@ -402,14 +494,14 @@ impl Render for Palette {
     }
 }
 
-fn read(paths: Vec<PathBuf>) -> Vec<Body> {
+fn read(paths: Vec<(PathBuf, String)>) -> Vec<Body> {
     paths
         .into_iter()
         .enumerate()
-        .filter_map(|(note, path)| {
+        .filter_map(|(note, (path, folder))| {
             // Same text as the editor gets, so offsets line up.
             let text = Note::new(path).read().ok()??;
-            Some(Body { note, lower: lowercase(&text), text })
+            Some(Body::new(note, text, folder))
         })
         .collect()
 }
@@ -427,11 +519,28 @@ pub fn lowercase(text: &str) -> String {
         .collect()
 }
 
-/// Lines that contain every word of the query, ignoring case, in note order.
+/// Lines that contain every word of the query, or match its `/regex/`, ignoring case, in note
+/// order. With only `[key:value]`, the line of that property in each note that has it.
 fn find_lines(bodies: &[Body], query: &str) -> Vec<Match> {
-    let lower = lowercase(query);
+    let (filter, query) = Filter::parse(query);
+    let bodies = bodies.iter().filter(|body| filter.allows(body));
+    if let Some(regex) = &filter.regex {
+        let Ok(regex) = regex else { return Vec::new() };
+        return find_pattern(bodies, regex);
+    }
+    let lower = lowercase(&query);
     let words: Vec<&str> = lower.split_whitespace().collect();
-    let Some(first) = words.first() else { return Vec::new() };
+    let Some(first) = words.first() else {
+        let Some(wanted) = filter.properties.first() else { return Vec::new() };
+        return bodies
+            .take(MAX_LINES)
+            .filter_map(|body| {
+                let property = property(body, wanted)?;
+                let line = property.range.start..body.text[property.range.clone()].find('\n').map_or(property.range.end, |n| property.range.start + n);
+                Some(show_line(body, line, &[&body.lower[property.range.start..property.range.start + property.key.len()]]))
+            })
+            .collect();
+    };
     let mut matches = Vec::new();
     for body in bodies {
         let mut next_line = 0;
@@ -456,11 +565,55 @@ fn find_lines(bodies: &[Body], query: &str) -> Vec<Match> {
     matches
 }
 
-/// Lines with a `#tag` that starts with `prefix`, ignoring case, in note order.
-fn find_tags(bodies: &[Body], prefix: &str) -> Vec<Match> {
-    let prefix = lowercase(prefix.trim_start_matches('#'));
+/// Lines with a pattern match, one each, in note order.
+fn find_pattern<'a>(bodies: impl Iterator<Item = &'a Body>, regex: &regex::Regex) -> Vec<Match> {
     let mut matches = Vec::new();
     for body in bodies {
+        let mut next_line = 0;
+        for found in regex.find_iter(&body.text).filter(|found| !found.is_empty()) {
+            if found.start() < next_line {
+                continue;
+            }
+            let start = body.text[..found.start()].rfind('\n').map_or(0, |n| n + 1);
+            let end = body.text[found.start()..].find('\n').map_or(body.text.len(), |n| found.start() + n);
+            next_line = end + 1;
+            // Only the part on its first line is highlighted.
+            let shown = found.start()..found.end().min(end);
+            let mut line = show_line(body, start..end, &[&body.lower[shown.clone()]]);
+            if let Target::Line { found: range, .. } = &mut line.target {
+                *range = found.range();
+            }
+            matches.push(line);
+            if matches.len() == MAX_LINES {
+                return matches;
+            }
+        }
+    }
+    matches
+}
+
+/// Lines with a `#tag` that starts with `prefix`, ignoring case, in note order, and the tags in
+/// front matter. `prefix` may be followed by `in:folder`.
+fn find_tags(bodies: &[Body], prefix: &str) -> Vec<Match> {
+    let (filter, prefix) = Filter::parse(prefix);
+    let prefix = lowercase(prefix.trim_start_matches('#'));
+    let mut matches = Vec::new();
+    for body in bodies.iter().filter(|body| filter.allows(body)) {
+        let tags = body.properties.iter().filter(|property| ["tags", "tag"].contains(&lowercase(&property.key).as_str()));
+        for property in tags {
+            let mut from = property.range.start + property.key.len();
+            for value in &property.values {
+                let value = lowercase(value.trim_start_matches('#'));
+                let Some(at) = body.lower[from..property.range.end].find(&value).map(|at| from + at) else { continue };
+                from = at + value.len();
+                if !value.starts_with(&prefix) {
+                    continue;
+                }
+                let start = body.lower[..at].rfind('\n').map_or(0, |n| n + 1);
+                let end = body.lower[at..].find('\n').map_or(body.lower.len(), |n| at + n);
+                matches.push(show_line(body, start..end, &[&body.lower[at..at + value.len()]]));
+            }
+        }
         let mut next_line = 0;
         for (ix, _) in body.text.match_indices('#') {
             let Some(end) = crate::markdown::tag_end(&body.text, ix) else { continue };
@@ -546,11 +699,11 @@ fn matches_keys(query: &str, keys: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{Body, Target, find_lines, find_tags, fuzzy, lowercase, matches_keys};
+    use super::{Body, Match, Target, find_lines, find_tags, fuzzy, lowercase, matches_keys};
     use std::time::Instant;
 
     fn body(note: usize, text: &str) -> Body {
-        Body { note, text: text.into(), lower: lowercase(text) }
+        Body::new(note, text.into(), "notes".into())
     }
 
     fn lines(bodies: &[Body], query: &str) -> Vec<(usize, String, String)> {
@@ -598,6 +751,33 @@ mod tests {
         );
         assert_eq!(find_tags(&bodies, "").len(), 3);
         assert!(find_tags(&bodies, "1").is_empty());
+        let mut work = body(2, "---\ntags: [home, '#work']\n---\nx");
+        work.folder = "notes/projects/2024".into();
+        let bodies = [body(0, "#work at home"), work];
+        let notes = |found: Vec<Match>| found.into_iter().map(|found| match found.target {
+            Target::Line { note, line, .. } => (note, line),
+            _ => panic!(),
+        }).collect::<Vec<_>>();
+        assert_eq!(notes(find_tags(&bodies, "work")), [(0, "#work at home".into()), (2, "tags: [home, '#work']".into())]);
+        assert_eq!(notes(find_tags(&bodies, "wo in:Projects")), [(2, "tags: [home, '#work']".into())]);
+    }
+
+    #[test]
+    fn filters_by_folder_pattern_and_property() {
+        let mut a = body(0, "---\nstatus: Done\ndue: 2024-05-01\n---\nPlan the trip\nplan b");
+        a.folder = "notes/work".into();
+        let mut b = body(1, "---\nstatus: open\n---\nPlan dinner");
+        b.folder = "home/work".into();
+        let bodies = [a, b];
+        let notes = |query: &str| lines(&bodies, query).into_iter().map(|(note, found, _)| (note, found)).collect::<Vec<_>>();
+        assert_eq!(notes("plan in:notes/work"), [(0, "Plan".into()), (0, "plan".into())]);
+        assert_eq!(notes("plan in:work"), [(0, "Plan".into()), (0, "plan".into()), (1, "Plan".into())]);
+        assert_eq!(notes("plan in:wor"), []);
+        assert_eq!(notes("plan [status:done]"), [(0, "Plan".into()), (0, "plan".into())]);
+        assert_eq!(notes("[status]"), [(0, "status".into()), (1, "status".into())]);
+        assert_eq!(notes("[due:2024]"), [(0, "due".into())]);
+        assert_eq!(notes("/^plan \\w+$/"), [(0, "plan b".into()), (1, "Plan dinner".into())]);
+        assert_eq!(notes("/plan (/"), []);
     }
 
     #[test]
