@@ -2,14 +2,16 @@
 
 use crate::{
     AddFolder, CloseMenu, CollapseFolders, DeleteNote, ExpandFolders, ExportHtml, ExportPdf, FindInNote, GoToHeading, MoveNote, NewNote, NextNote, NoteHistory, OpenPath, PreviousNote, Quit, RenameNote, ReplaceInNote, Save,
-    RemoveFolder, RevealNote, SaveAs, SortBy, SortNotes, TodaysNote, ToggleGraph, TogglePin, ToggleSettings, ToggleSidebar, ZoomIn, ZoomOut,
+    RemoveFolder, RevealNote, SaveAs, SortBy, SortNotes, ReloadPlugins, TodaysNote, ToggleGraph, TogglePanels, TogglePin, TogglePlugins, ToggleSettings, ToggleSidebar, ZoomIn, ZoomOut,
     editor::{self, DeleteLines, DuplicateLines, EditTable, Format, InsertImage, InsertLink, InsertTable, Kind, MoveLines, Redo, SelectAll, TableChange, ToggleTask, TurnInto, Undo},
-    find, graph, palette, settings,
+    find, graph, palette,
+    plugins::{Plugins, page},
+    settings,
 };
-use gpui::{Action, App, KeyBinding};
+use gpui::{Action, App, KeyBinding, SharedString};
 
 pub struct Command {
-    pub name: &'static str,
+    pub name: SharedString,
     /// Empty for commands only the menu runs.
     pub keys: &'static str,
     pub action: Box<dyn Action>,
@@ -19,7 +21,7 @@ pub struct Command {
 fn command(name: &'static str, keys: &'static str, action: impl Action, context: Option<&str>) -> Command {
     let boxed = action.boxed_clone();
     let binding = (!keys.is_empty()).then(|| KeyBinding::new(keys, action, context));
-    Command { name, keys, action: boxed, binding }
+    Command { name: name.into(), keys, action: boxed, binding }
 }
 
 fn global(name: &'static str, keys: &'static str, action: impl Action) -> Command {
@@ -66,6 +68,9 @@ pub fn all() -> Vec<Command> {
         global("Toggle sidebar", "secondary-b", ToggleSidebar),
         global("Graph view", "secondary-shift-g", ToggleGraph),
         global("Settings", "secondary-,", ToggleSettings),
+        global("Plugins", "", TogglePlugins),
+        global("Reload plugins", "", ReloadPlugins),
+        global("Show or hide the plugins' panels", "secondary-shift-j", TogglePanels),
         global("Find in note", "secondary-f", FindInNote),
         global("Zoom in", "secondary-+", ZoomIn),
         global("Zoom out", "secondary--", ZoomOut),
@@ -104,12 +109,19 @@ pub fn all() -> Vec<Command> {
     ]
 }
 
+/// The commands of the plugins that are on. Only the menu runs them.
+pub fn plugins(cx: &App) -> Vec<Command> {
+    let commands = cx.try_global::<Plugins>().map(Plugins::commands).unwrap_or_default();
+    commands.into_iter().map(|(name, action)| Command { name, keys: "", action: Box::new(action), binding: None }).collect()
+}
+
 pub fn bind_keys(cx: &mut App) {
     editor::bind_keys(cx);
     palette::bind_keys(cx);
     find::bind_keys(cx);
     settings::bind_keys(cx);
     graph::bind_keys(cx);
+    page::bind_keys(cx);
     cx.bind_keys(all().into_iter().filter_map(|command| command.binding));
     // + is Shift+= on US keyboards.
     cx.bind_keys([KeyBinding::new("secondary-=", ZoomIn, None), KeyBinding::new("escape", CloseMenu, Some("Menu"))]);

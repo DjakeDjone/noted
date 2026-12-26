@@ -36,6 +36,8 @@ spellbook = "0.4"
 nlprule = "=0.6.4"
 # Unpacks nlprule's rule files; already in the dependency tree.
 flate2 = "1"
+# Runs plugins (src/plugins.rs): the QuickJS JavaScript engine, which has no file or network access of its own.
+rquickjs = "0.15"
 
 [build-dependencies]
 # Checks the files build.rs downloads; already in the dependency tree.

@@ -160,8 +160,8 @@ pub struct Palette {
     selected: usize,
     scroll: UniformListScrollHandle,
     current: Current,
-    /// Set when the menu asks for text instead of searching.
-    asking: Option<&'static str>,
+    /// Whether the menu asks for text instead of searching.
+    asking: bool,
     /// Set when it lists earlier versions instead of notes and commands.
     versions: bool,
 }
@@ -186,16 +186,16 @@ impl Palette {
     }
 
     /// Asks for a line of text, starting from `answer`. Enter gives it, Escape cancels.
-    pub fn ask(question: &'static str, answer: &str, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn ask(question: SharedString, answer: &str, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let current = Current { path: PathBuf::new(), recent: Vec::new(), headings: Vec::new() };
         let mut this = Self::with_input(question, current, window, cx);
-        this.asking = Some(question);
+        this.asking = true;
         this.input.update(cx, |input, cx| input.replace_selection(answer, cx));
         this
     }
 
-    fn with_input(placeholder: &'static str, current: Current, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let input = cx.new(|cx| Editor::field(WIDTH - 40., placeholder, cx));
+    fn with_input(placeholder: impl Into<SharedString>, current: Current, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let input = cx.new(|cx| Editor::field(WIDTH - 40., placeholder.into(), cx));
         cx.subscribe(&input, |this, _, _: &EditorEvent, cx| this.search(cx)).detach();
         window.focus(&input.focus_handle(cx));
         Self {
@@ -207,7 +207,7 @@ impl Palette {
             selected: 0,
             scroll: UniformListScrollHandle::new(),
             current,
-            asking: None,
+            asking: false,
             versions: false,
         }
     }
@@ -218,12 +218,12 @@ impl Palette {
         }
         self.reading = None;
         self.bodies = None;
-        self.items = notes.iter().cloned().map(Item::Note).chain(commands::all().into_iter().map(Item::Command)).collect();
+        self.items = notes.iter().cloned().map(Item::Note).chain(commands::all().into_iter().chain(commands::plugins(cx)).map(Item::Command)).collect();
         self.search(cx);
     }
 
     fn search(&mut self, cx: &mut Context<Self>) {
-        if self.asking.is_some() {
+        if self.asking {
             return;
         }
         let query = self.input.read(cx).text().to_string();
@@ -274,7 +274,7 @@ impl Palette {
             .filter_map(|(item, entry)| {
                 let found = match entry {
                     Item::Note(note) => fuzzy(&query, &note.name),
-                    Item::Command(command) => fuzzy(&query, command.name).or_else(|| {
+                    Item::Command(command) => fuzzy(&query, &command.name).or_else(|| {
                         matches_keys(&query, command.keys).then_some((0, Vec::new()))
                     }),
                     Item::Version(when, _) => fuzzy(&query, when),
@@ -315,7 +315,7 @@ impl Palette {
     }
 
     fn confirm(&mut self, ix: usize, cx: &mut Context<Self>) {
-        if self.asking.is_some() {
+        if self.asking {
             return cx.emit(PaletteEvent::Answer(self.input.read(cx).text().to_string()));
         }
         let Some(found) = self.matches.get(ix) else { return };
@@ -471,7 +471,7 @@ impl Render for Palette {
                                 .py(px(8.))
                                 .text_color(theme::muted())
                                 .child(match query.chars().next() {
-                                    _ if self.asking.is_some() => "Enter to confirm, Escape to cancel",
+                                    _ if self.asking => "Enter to confirm, Escape to cancel",
                                     _ if self.versions && self.items.is_empty() => "No earlier versions yet: one is kept every ten minutes as you write",
                                     _ if reading => "Reading notes…",
                                     Some('%') if query[1..].trim().is_empty() => "Type words, a /regex/, in:folder or [property:value]",

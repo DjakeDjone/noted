@@ -25,6 +25,7 @@ impl AssetSource for Icons {
             "folder-open" => r#"<path d="M3 17V6.5A2.5 2.5 0 0 1 5.5 4h4l2 2.5h6A2.5 2.5 0 0 1 20 9v1M3 17l2.6-6.2A1.5 1.5 0 0 1 7 10h13.2a1 1 0 0 1 .9 1.4l-2.8 7.2a2 2 0 0 1-1.9 1.4H5a2 2 0 0 1-2-2z"/>"#,
             "pin" => r#"<path d="M12 16.5V22M9 2.5h6l-1 7.5 4 4.5H6l4-4.5z"/>"#,
             "graph" => r#"<circle cx="6" cy="6" r="2.5"/><circle cx="18" cy="9" r="2.5"/><circle cx="9" cy="18" r="2.5"/><path d="m8.5 6.6 7 1.8M6.7 8.4l1.6 7.2m8-4.8-5.6 5.4"/>"#,
+            "chevron" => r#"<path d="m9 5 7 7-7 7"/>"#,
             "settings" => r#"<path d="M3 7h3m5 0h10M3 17h10m5 0h3"/><circle cx="8.5" cy="7" r="2.5"/><circle cx="15.5" cy="17" r="2.5"/>"#,
             _ => return Ok(None),
         };

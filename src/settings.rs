@@ -2,6 +2,8 @@
 
 use crate::{
     caption, complete,
+    editor::{COLUMN, GUTTER},
+    icons::icon,
     palette::opening,
     theme::{self, THEMES, px},
 };
@@ -15,6 +17,7 @@ pub fn bind_keys(cx: &mut App) {
 
 pub enum SettingsEvent {
     Close,
+    Plugins,
     Failed(String),
 }
 
@@ -82,9 +85,6 @@ impl Settings {
     }
 }
 
-/// The panel's width; the theme previews and the descriptions need the room.
-const WIDTH: f32 = 600.;
-
 /// The Esc button that leaves a page (settings, graph) for the note.
 pub fn close_button() -> Stateful<Div> {
     div()
@@ -102,7 +102,7 @@ pub fn close_button() -> Stateful<Div> {
         .child("Esc")
 }
 
-fn section(name: &'static str) -> Div {
+pub fn section(name: &'static str) -> Div {
     div()
         .px(px(4.))
         .pt(px(20.))
@@ -114,7 +114,7 @@ fn section(name: &'static str) -> Div {
 }
 
 /// Rows that belong together, in one box with lines between them.
-fn group(rows: Vec<AnyElement>) -> Div {
+pub fn group(rows: Vec<AnyElement>) -> Div {
     div().flex().flex_col().rounded(px(10.)).border_1().border_color(theme::outline()).children(
         rows.into_iter()
             .enumerate()
@@ -122,7 +122,7 @@ fn group(rows: Vec<AnyElement>) -> Div {
     )
 }
 
-fn switch(on: bool) -> Div {
+pub fn switch(on: bool) -> Div {
     div()
         .w(px(36.))
         .h(px(20.))
@@ -136,7 +136,8 @@ fn switch(on: bool) -> Div {
 }
 
 /// A name with what it does under it, and `control` on the right.
-fn labeled(id: &'static str, name: &'static str, description: impl Into<SharedString>, control: impl IntoElement) -> Stateful<Div> {
+pub fn labeled(id: impl Into<ElementId>, name: impl Into<SharedString>, description: impl Into<SharedString>, control: impl IntoElement) -> Stateful<Div> {
+    let description = description.into();
     div()
         .id(id)
         .px(px(16.))
@@ -151,14 +152,14 @@ fn labeled(id: &'static str, name: &'static str, description: impl Into<SharedSt
                 .flex()
                 .flex_col()
                 .gap(px(2.))
-                .child(div().text_color(theme::heading()).child(name))
-                .child(div().text_size(px(12.)).text_color(theme::muted()).child(description.into())),
+                .child(div().text_color(theme::heading()).child(name.into()))
+                .when(!description.is_empty(), |this| this.child(div().text_size(px(12.)).text_color(theme::muted()).child(description))),
         )
         .child(control)
 }
 
 /// A setting that is on or off.
-fn toggle(id: &'static str, name: &'static str, description: impl Into<SharedString>, on: bool) -> Stateful<Div> {
+pub fn toggle(id: impl Into<ElementId>, name: impl Into<SharedString>, description: impl Into<SharedString>, on: bool) -> Stateful<Div> {
     labeled(id, name, description, switch(on)).cursor_pointer()
 }
 
@@ -285,17 +286,16 @@ impl Render for Settings {
             .flex_col()
             .items_center()
             .pt(px(48.))
-            .px(px(16.))
+            .px(px(GUTTER))
             .key_context("Settings")
             .track_focus(&self.focus)
             .on_action(cx.listener(|_, _: &Close, _, cx| cx.emit(SettingsEvent::Close)))
             .child(
                 div()
                     .id("settings")
-                    .w(px(WIDTH))
+                    .w(px(COLUMN))
                     .max_w_full()
                     .flex_none()
-                    .px(px(20.))
                     .pb(px(48.))
                     .flex()
                     .flex_col()
@@ -339,6 +339,13 @@ impl Render for Settings {
                     ]))
                     .child(section("WRITING"))
                     .child(group(writing))
+                    .child(section("PLUGINS"))
+                    .child(group(vec![
+                        labeled("plugins", "Plugins", "Add commands, panels and code blocks to Noted", icon("chevron", 16.).text_color(theme::muted()))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(SettingsEvent::Plugins)))
+                            .into_any_element(),
+                    ]))
                     .with_animation("panel", opening(), |panel, t| panel.relative().top(px(-6. * (1. - t)))),
             )
             .with_animation("settings", opening(), |settings, t| settings.opacity(t))

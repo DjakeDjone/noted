@@ -1,0 +1,15 @@
+{{template "head"}}
+<title>Noted plugins</title>
+<meta name="description" content="Plugins for Noted, a small Markdown editor.">
+<main>
+  <h1>Plugins for Noted</h1>
+  <p>To install one, open the menu in <a href="https://github.com/DjakeDjone/noted">Noted</a> with Ctrl+K and choose <strong>Plugins</strong>.</p>
+  <ul class="plugins">
+    {{- range .}}
+    <li>
+      <a href="/plugins/{{.ID}}">{{.Name}}</a>
+      <p>{{.Description}}</p>
+    </li>
+    {{- end}}
+  </ul>
+</main>

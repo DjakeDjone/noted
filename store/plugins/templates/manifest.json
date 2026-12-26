@@ -1,0 +1,10 @@
+{
+  "id": "templates",
+  "name": "Templates",
+  "version": "1.0.0",
+  "description": "Makes a command of every note in your Templates folder. {{date}}, {{time}}, {{title}} and {{selection}} are filled in.",
+  "author": "Noted",
+  "permissions": [
+    "notes:read"
+  ]
+}

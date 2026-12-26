@@ -13,6 +13,9 @@ mod markdown;
 mod math;
 mod notes;
 mod palette;
+mod plugins;
+#[cfg(target_os = "linux")]
+mod prompt;
 mod script;
 mod settings;
 mod syntax;
@@ -22,12 +25,14 @@ mod theme;
 use editor::{Editor, EditorEvent};
 use find::{Find, FindClosed};
 use graph::{Graph, GraphEvent};
-use futures::{FutureExt, future::Shared};
+use futures::{FutureExt, StreamExt, future::Shared};
 use gpui::{prelude::*, *};
 use icons::icon;
 use notes::{Entry, Note, Sort};
 use palette::{Current, Palette, PaletteEvent, opening};
+use plugins::{Plugins, RunPlugin, Said, engine::{Message, Open}, page::{Page, PageEvent}, view::Click};
 use settings::{Settings, SettingsEvent};
+use serde_json::{Value, json};
 use std::{
     collections::HashSet,
     env,
@@ -38,7 +43,14 @@ use std::{
 use theme::px;
 
 const SIDEBAR: f32 = 232.;
+/// The plugins' panels, on the right.
+const PANELS: f32 = 268.;
+/// In a narrower window they'd leave too little for the note.
+const PANELS_MIN_WINDOW: f32 = 860.;
 const SAVE_DELAY: Duration = Duration::from_millis(500);
+/// How long a pause in typing is before plugins hear of the new text.
+const TELL_DELAY: Duration = Duration::from_millis(150);
+const NOTICE: Duration = Duration::from_secs(6);
 /// How often to look whether another program changed the open note.
 const DISK_CHECK: Duration = Duration::from_secs(2);
 
@@ -47,7 +59,7 @@ actions!(
     [
         Quit, Save, SaveAs, NewNote, OpenPath, NextNote, PreviousNote, ToggleSidebar, TogglePalette, ToggleSettings, FindInNote, ReplaceInNote,
         ZoomIn, ZoomOut, RenameNote, MoveNote, DeleteNote, TodaysNote, GoToHeading, ExportHtml, ExportPdf, AddFolder, RemoveFolder,
-        RevealNote, CollapseFolders, ExpandFolders, CloseMenu, ToggleGraph, TogglePin, NoteHistory
+        RevealNote, CollapseFolders, ExpandFolders, CloseMenu, ToggleGraph, TogglePin, NoteHistory, TogglePlugins, ReloadPlugins, TogglePanels
     ]
 );
 
@@ -73,6 +85,10 @@ enum Question {
     RenameFolder(PathBuf),
     NewNoteIn(PathBuf),
     SortProperty,
+    /// A plugin's question.
+    Plugin(SharedString),
+    /// The new value of a plugin's setting, a number if it was one.
+    PluginSetting { plugin: String, key: String, number: bool },
 }
 
 /// A right-click menu, where the mouse was.
@@ -143,6 +159,13 @@ struct Workspace {
     menu_focus: FocusHandle,
     settings: Option<Entity<Settings>>,
     graph: Option<Entity<Graph>>,
+    plugins: Option<Entity<Page>>,
+    /// Whether the plugins' panels are shown, if there are any.
+    panels: bool,
+    /// The pending message to plugins about the text; replacing it drops the old one.
+    telling: Task<()>,
+    /// What a plugin wants to say, and the wait before it goes.
+    notice: Option<(SharedString, Task<()>)>,
     find: Option<Entity<Find>>,
     error: Option<SharedString>,
     save: Option<Task<()>>,
@@ -213,6 +236,10 @@ impl Workspace {
             menu_focus: cx.focus_handle(),
             settings: None,
             graph: None,
+            plugins: None,
+            panels: true,
+            telling: Task::ready(()),
+            notice: None,
             find: None,
             error: None,
             save: None,
@@ -227,7 +254,189 @@ impl Workspace {
             this.folder = folder;
         }
         this.open(path, window, cx);
+        this.start_plugins(window, cx);
         this
+    }
+
+    /// Loads the plugins once the window is there, and from then on does what they ask for.
+    fn start_plugins(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (plugins, mut heard) = Plugins::new(&self.drafts);
+        cx.set_global(plugins);
+        // What plugins offer changes as they're turned on and off.
+        cx.observe_global::<Plugins>(|this, cx| {
+            let plugins = cx.global::<Plugins>();
+            let languages = plugins.languages();
+            let running: HashSet<String> = plugins.installed.iter().filter(|plugin| plugin.is_on()).map(|plugin| plugin.manifest.id.clone()).collect();
+            this.editor.update(cx, |editor, cx| {
+                editor.set_languages(languages, cx);
+                editor.keep_highlights(|id| running.contains(id));
+            });
+            cx.notify();
+        })
+        .detach();
+        cx.spawn_in(window, async move |this, cx| {
+            this.update(cx, |this, cx| this.reload_plugins(cx)).ok();
+            while let Some(said) = heard.next().await {
+                if this.update_in(cx, |this, window, cx| this.hear(said, window, cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn reload_plugins(&mut self, cx: &mut Context<Self>) {
+        self.tell("open", None, cx);
+        for error in cx.update_global::<Plugins, _>(|plugins, _| plugins.load()) {
+            self.fail(error);
+        }
+        cx.notify();
+    }
+
+    /// The open note as plugins see it.
+    fn note_now(&self, cx: &App) -> Open {
+        Open { path: self.note.path.clone(), name: self.title(cx), text: self.editor.read(cx).text().into() }
+    }
+
+    fn tell(&mut self, event: &'static str, from: Option<PathBuf>, cx: &mut Context<Self>) {
+        // It's about the text as it is, so an earlier change needn't be told anymore.
+        self.telling = Task::ready(());
+        if let Some(plugins) = cx.try_global::<Plugins>() {
+            plugins.tell(event, self.note_now(cx), from);
+        }
+    }
+
+    /// Does what a plugin asked for.
+    fn hear(&mut self, mut said: Said, window: &mut Window, cx: &mut Context<Self>) {
+        let plugins = cx.global::<Plugins>();
+        if !plugins.heeds(&said) {
+            return;
+        }
+        if plugins.is_news(&said) {
+            cx.update_global::<Plugins, _>(|plugins, cx| plugins.hear(&mut said, cx));
+        }
+        let (plugin, outcome) = (said.plugin, said.outcome);
+        let name = cx.global::<Plugins>().name(&plugin);
+        if let Some((base, found)) = outcome.highlights {
+            self.editor.update(cx, |editor, cx| editor.set_highlights(plugin.clone(), &base, found, cx));
+        }
+        for edit in outcome.edits {
+            let same = edit.path == self.note.path;
+            if same && self.editor.update(cx, |editor, cx| editor.apply(&edit.base, edit.text, edit.selection, cx)) {
+                // Now, so that its code blocks below are drawn from the new text.
+                self.tell("change", None, cx);
+            } else {
+                self.fail(format!("{name}: the note changed in the meantime, so it was left as it is. Try again"));
+            }
+            cx.notify();
+        }
+        if let Some(notice) = outcome.notice {
+            let wait = cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(NOTICE).await;
+                this.update(cx, |this, cx| {
+                    this.notice = None;
+                    cx.notify();
+                })
+                .ok();
+            });
+            fonts::ensure(&notice, cx);
+            self.notice = Some((format!("{name}: {notice}").into(), wait));
+            cx.notify();
+        }
+        if let Some(error) = outcome.error {
+            self.fail(format!("{name}: {error}"));
+            cx.notify();
+        }
+        if outcome.wrote {
+            self.list_notes(cx);
+            cx.global::<Plugins>().notes_changed();
+        }
+        if outcome.refresh || outcome.wrote {
+            self.editor.update(cx, |editor, cx| editor.redraw_blocks(cx));
+        }
+        if let Some((path, line)) = outcome.open {
+            if path != self.note.path {
+                self.open(path.clone(), window, cx);
+            }
+            if let Some(line) = line.filter(|_| self.note.path == path) {
+                self.editor.update(cx, |editor, cx| {
+                    let start = editor.text().split_inclusive('\n').take(line.saturating_sub(1)).map(str::len).sum::<usize>();
+                    let end = start + editor.text()[start..].lines().next().unwrap_or_default().len();
+                    editor.show(start..end, cx);
+                });
+            }
+        }
+        if let Some((question, value)) = outcome.ask {
+            self.close_palette(window, cx);
+            self.ask(Question::Plugin(plugin), question, &value, window, cx);
+        }
+    }
+
+    fn call_plugin(&mut self, plugin: &str, call: Value, cx: &mut Context<Self>) {
+        let selection = self.editor.read(cx).selection();
+        cx.global::<Plugins>().call(plugin, call, self.note_now(cx), selection);
+    }
+
+    fn toggle_plugins(&mut self, _: &TogglePlugins, window: &mut Window, cx: &mut Context<Self>) {
+        let open = self.plugins.is_some();
+        self.close_palette(window, cx);
+        if open {
+            return;
+        }
+        let page = cx.new(|cx| Page::new(window, cx));
+        cx.subscribe_in(&page, window, |this, _, event, window, cx| match event {
+            PageEvent::Close => this.close_palette(window, cx),
+            PageEvent::Failed(message) => {
+                this.fail(message.clone());
+                cx.notify();
+            }
+            PageEvent::Ask { plugin, key, name, value } => {
+                let number = value.is_number();
+                let value = value.as_str().map_or_else(|| value.to_string(), str::to_string);
+                this.ask(Question::PluginSetting { plugin: plugin.clone(), key: key.clone(), number }, name.clone(), &value, window, cx);
+            }
+        })
+        .detach();
+        self.plugins = Some(page);
+    }
+
+    /// The plugins' panels, one above the other.
+    fn render_panels(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let panels = cx.try_global::<Plugins>()?.panels();
+        if panels.is_empty() {
+            return None;
+        }
+        let shown: Vec<_> = panels.into_iter().map(|(plugin, ix, title, panel)| {
+            let this = cx.weak_entity();
+            let id = SharedString::from(format!("panel {plugin} {ix}"));
+            let click: Click = Rc::new(move |click, _, cx| {
+                let call = json!({ "kind": "click", "view": format!("panel {ix}"), "click": click });
+                this.update(cx, |this, cx| this.call_plugin(&plugin, call, cx)).ok();
+            });
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .child(div().text_size(px(11.)).font_weight(FontWeight::SEMIBOLD).text_color(theme::muted()).child(title.to_uppercase()))
+                .child(panel.render(id, px(PANELS - 40.), &click))
+        }).collect();
+        Some(
+            div()
+                .id("panels")
+                .w(px(PANELS))
+                .h_full()
+                .flex_none()
+                .overflow_y_scroll()
+                .p(px(20.))
+                .flex()
+                .flex_col()
+                .gap(px(26.))
+                .bg(theme::sidebar())
+                .border_l_1()
+                .border_color(theme::border())
+                .text_size(px(13.))
+                .children(shown),
+        )
     }
 
     fn open(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
@@ -249,6 +458,7 @@ impl Workspace {
                 self.error = None;
                 notes::opened(&mut self.recent, &self.note.path, &self.drafts);
                 self.update_title(window, cx);
+                self.tell("open", None, cx);
             }
             Err(error) => self.fail(format!("Can't open {}: {error}", note.name())),
         }
@@ -356,6 +566,10 @@ impl Workspace {
                 }
                 let previous = std::mem::replace(&mut this.entries, entries);
                 this.include_draft(cx);
+                if let Some(plugins) = cx.try_global::<Plugins>() {
+                    let mut shared = plugins.shared();
+                    (shared.entries, shared.folder) = (this.entries.clone(), this.folder.clone());
+                }
                 if this.entries == previous {
                     return;
                 }
@@ -366,6 +580,10 @@ impl Workspace {
                 for entry in &this.entries {
                     fonts::ensure(&entry.name, cx);
                 }
+                if let Some(plugins) = cx.try_global::<Plugins>() {
+                    plugins.notes_changed();
+                }
+                this.editor.update(cx, |editor, cx| editor.redraw_blocks(cx));
                 cx.notify();
             }).ok();
         }));
@@ -470,6 +688,10 @@ impl Workspace {
             }
             Err(error) => self.fail(format!("Can't save: {error}")),
         }
+        if result.is_ok() {
+            self.tell("save", None, cx);
+            self.editor.update(cx, |editor, cx| editor.redraw_blocks(cx));
+        }
         cx.notify();
         result.is_ok()
     }
@@ -489,6 +711,17 @@ impl Workspace {
             EditorEvent::Changed => {
                 self.close_anyway = false;
                 self.schedule_save(cx);
+                if cx.try_global::<Plugins>().is_some_and(Plugins::any_running) {
+                    self.telling = cx.spawn(async move |this, cx| {
+                        cx.background_executor().timer(TELL_DELAY).await;
+                        this.update(cx, |this, cx| {
+                            if let Some(plugins) = cx.try_global::<Plugins>() {
+                                plugins.tell("change", this.note_now(cx), None);
+                            }
+                        })
+                        .ok();
+                    });
+                }
                 if self.is_draft() {
                     self.update_title(window, cx);
                 }
@@ -508,6 +741,9 @@ impl Workspace {
             EditorEvent::Failed(message) => {
                 self.fail(message.clone());
                 cx.notify();
+            }
+            EditorEvent::PluginClick { plugin, view, click } => {
+                self.call_plugin(plugin, json!({ "kind": "click", "view": view, "click": click }), cx);
             }
         }
     }
@@ -606,13 +842,29 @@ impl Workspace {
         self.ask(Question::RenameNote, "New name, or folder/name to move it", &current, window, cx);
     }
 
-    fn ask(&mut self, question: Question, text: &'static str, answer: &str, window: &mut Window, cx: &mut Context<Self>) {
+    fn ask(&mut self, question: Question, text: impl Into<SharedString>, answer: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.question = question;
-        let palette = cx.new(|cx| Palette::ask(text, answer, window, cx));
+        let palette = cx.new(|cx| Palette::ask(text.into(), answer, window, cx));
         self.show_palette(palette, window, cx);
     }
 
     fn answered(&mut self, answer: &str, window: &mut Window, cx: &mut Context<Self>) {
+        match &self.question {
+            Question::Plugin(plugin) => {
+                let plugin = plugin.clone();
+                return self.call_plugin(&plugin, json!({ "kind": "answer", "value": answer }), cx);
+            }
+            Question::PluginSetting { plugin, key, number } => {
+                let value = if *number { answer.trim().parse::<f64>().map(|number| json!(number)) } else { Ok(json!(answer)) };
+                match value {
+                    Ok(value) => cx.global::<Plugins>().send(plugin, Message::Setting { key: key.clone(), value }),
+                    Err(_) => self.fail(format!("“{answer}” isn't a number")),
+                }
+                // Back to where the setting is.
+                return self.toggle_plugins(&TogglePlugins, window, cx);
+            }
+            _ => {}
+        }
         let answer = answer.trim().trim_end_matches(".md");
         let plain = Path::new(answer).components().all(|part| matches!(part, Component::Normal(_)));
         if answer.is_empty() || !plain || answer.ends_with('/') {
@@ -642,6 +894,7 @@ impl Workspace {
                     }
                 }
             }
+            Question::Plugin(_) | Question::PluginSetting { .. } => unreachable!("answered above"),
         }
     }
 
@@ -981,6 +1234,7 @@ impl Workspace {
                 editor.reload(text, cx);
             }
         });
+        self.tell("rename", Some(from.clone()), cx);
         self.recent.retain(|path| *path != from);
         notes::opened(&mut self.recent, &self.note.path, &self.drafts);
         self.error = (stale > 0).then(|| format!("Renamed, but {stale} notes still link to “{old}”").into());
@@ -1114,8 +1368,6 @@ impl Workspace {
 
     fn toggle_sidebar(&mut self, _: &ToggleSidebar, _: &mut Window, cx: &mut Context<Self>) {
         self.sidebar = !self.sidebar;
-        let inset = if self.sidebar { SIDEBAR } else { 0. };
-        self.editor.update(cx, |editor, cx| editor.set_inset(inset, cx));
         cx.notify();
     }
 
@@ -1189,6 +1441,7 @@ impl Workspace {
         let settings = cx.new(|cx| Settings::new(window, cx));
         cx.subscribe_in(&settings, window, |this, _, event, window, cx| match event {
             SettingsEvent::Close => this.close_palette(window, cx),
+            SettingsEvent::Plugins => this.toggle_plugins(&TogglePlugins, window, cx),
             SettingsEvent::Failed(message) => {
                 this.fail(message.clone());
                 cx.notify();
@@ -1235,6 +1488,7 @@ impl Workspace {
         self.palette = None;
         self.settings = None;
         self.graph = None;
+        self.plugins = None;
         window.focus(&self.editor.focus_handle(cx));
         cx.notify();
     }
@@ -1589,13 +1843,27 @@ fn row_button(id: &'static str, name: &'static str) -> Stateful<Div> {
 }
 
 impl Render for Workspace {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let on_note = self.graph.is_none() && self.settings.is_none() && self.plugins.is_none();
+        let wide = window.viewport_size().width >= px(PANELS_MIN_WINDOW);
+        let panels = if on_note && wide && self.panels { self.render_panels(cx) } else { None };
+        let inset = if self.sidebar { SIDEBAR } else { 0. } + if panels.is_some() { PANELS } else { 0. };
+        self.editor.update(cx, |editor, cx| editor.set_inset(inset, cx));
         div()
             .size_full()
             .flex()
             .text_color(theme::text())
             .font_family(fonts::TEXT)
             .text_size(px(13.5))
+            .on_action(cx.listener(Self::toggle_plugins))
+            .on_action(cx.listener(|this, _: &ReloadPlugins, _, cx| this.reload_plugins(cx)))
+            .on_action(cx.listener(|this, _: &TogglePanels, _, cx| {
+                this.panels = !this.panels;
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, action: &RunPlugin, _, cx| {
+                this.call_plugin(&action.plugin, json!({ "kind": "command", "index": action.command }), cx);
+            }))
             .on_action(cx.listener(Self::save_now))
             .on_action(cx.listener(Self::save_as))
             .on_action(cx.listener(|this, _: &Quit, _, cx| {
@@ -1648,13 +1916,14 @@ impl Render for Workspace {
                     .bg(theme::background())
                     .flex()
                     .flex_col()
-                    // The graph and the settings open as pages in place of the note.
-                    .child(div().flex_1().min_h_0().map(|this| match (&self.graph, &self.settings) {
-                        (Some(graph), _) => this.child(graph.clone()),
-                        (None, Some(settings)) => this.child(settings.clone()),
-                        (None, None) => this.child(self.editor.clone()),
+                    // The graph, the settings and the plugins open as pages in place of the note.
+                    .child(div().flex_1().min_h_0().map(|this| match (&self.graph, &self.settings, &self.plugins) {
+                        (Some(graph), ..) => this.child(graph.clone()),
+                        (None, Some(settings), _) => this.child(settings.clone()),
+                        (None, None, Some(plugins)) => this.child(plugins.clone()),
+                        (None, None, None) => this.child(self.editor.clone()),
                     }))
-                    .when(self.graph.is_none() && self.settings.is_none(), |this| this.children(self.render_backlinks(cx)))
+                    .when(on_note, |this| this.children(self.render_backlinks(cx)))
                     .when(!self.sidebar, |this| {
                         this.child(
                             div()
@@ -1673,8 +1942,13 @@ impl Render for Workspace {
                         let line = div().flex_none().truncate().px(px(16.)).py(px(6.)).text_color(theme::error()).child(error);
                         this.child(line.with_animation("error", opening(), |line, t| line.opacity(t)))
                     })
+                    .when_some(self.notice.as_ref().map(|(notice, _)| notice.clone()), |this, notice| {
+                        let line = div().flex_none().truncate().px(px(16.)).py(px(6.)).text_color(theme::soft()).child(notice);
+                        this.child(line.with_animation("notice", opening(), |line, t| line.opacity(t)))
+                    })
                     .children(self.find.clone()),
             )
+            .children(panels)
             .children(self.palette.clone())
             .children(self.render_menu(cx))
     }
@@ -1704,6 +1978,8 @@ fn main() {
             complete::warm();
         }
         commands::bind_keys(cx);
+        #[cfg(target_os = "linux")]
+        prompt::install(cx);
         cx.on_window_closed(|cx| {
             if cx.windows().is_empty() {
                 cx.quit();
@@ -1731,11 +2007,12 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{Workspace, commands};
-    use gpui::TestAppContext;
+    use super::{Plugins, TELL_DELAY, Workspace, commands};
+    use gpui::{BorrowAppContext, TestAppContext};
     use std::{
         fs,
         path::{Path, PathBuf},
+        time::{Duration, Instant},
     };
 
     /// A folder of the test's own.
@@ -2185,6 +2462,133 @@ mod tests {
         assert!(!state(cx).2);
         cx.simulate_keystrokes("secondary-z");
         assert_eq!(state(cx).0, "apple pear\npEAR");
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    /// Lets the plugins' threads work until `done`, or panics.
+    fn wait(cx: &mut gpui::VisualTestContext, what: &str, mut done: impl FnMut(&mut gpui::VisualTestContext) -> bool) {
+        let start = Instant::now();
+        while !done(cx) {
+            assert!(start.elapsed() < Duration::from_secs(20), "no {what}");
+            std::thread::sleep(Duration::from_millis(5));
+            cx.executor().advance_clock(Duration::from_millis(20));
+            cx.run_until_parked();
+        }
+    }
+
+    /// Puts plugins in the folder of a workspace whose drafts are in `folder`, all of them on.
+    fn add_plugins(folder: &Path, plugins: &[(&str, serde_json::Value, String)]) {
+        let plugins_folder = folder.join("plugins");
+        for (id, permissions, source) in plugins {
+            fs::create_dir_all(plugins_folder.join(id)).unwrap();
+            let manifest = serde_json::json!({ "id": id, "name": id, "version": "1", "permissions": permissions });
+            fs::write(plugins_folder.join(id).join("manifest.json"), manifest.to_string()).unwrap();
+            fs::write(plugins_folder.join(id).join("main.js"), source).unwrap();
+        }
+        let approved: serde_json::Map<_, _> = plugins.iter().map(|(id, permissions, _)| (id.to_string(), permissions.clone())).collect();
+        fs::write(plugins_folder.join("approved.json"), serde_json::Value::from(approved).to_string()).unwrap();
+    }
+
+    #[gpui::test]
+    fn plugins_add_commands_blocks_and_panels(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        // Beside the notes, not among them, as for real.
+        let folder = temp("plugins");
+        let notes = folder.join("notes");
+        fs::create_dir_all(&notes).unwrap();
+        fs::write(notes.join("A.md"), "one\n\n```tasks\n```\n\n- [ ] here").unwrap();
+        fs::write(notes.join("B.md"), "- [ ] there").unwrap();
+        let store = |id: &str| fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("store/plugins").join(id).join("main.js")).unwrap();
+        add_plugins(&folder, &[
+            ("tasks", serde_json::json!(["notes:read", "notes:write"]), store("tasks")),
+            ("statistics", serde_json::json!([]), store("statistics")),
+            ("asks", serde_json::json!([]), "export default class extends Plugin { onload() {
+                this.addCommand({ name: 'Shout', run: () => this.ask('What?', (answer, editor) => editor.replaceSelection(answer.toUpperCase())) });
+            } }".into()),
+        ]);
+        let (workspace, cx) = cx.add_window_view(|window, cx| {
+            commands::bind_keys(cx);
+            Workspace::new(Some(notes.clone()), Some(notes.join("A.md")), folder.join("drafts"), window, cx)
+        });
+        let text = |cx: &mut gpui::VisualTestContext| workspace.read_with(cx, |this, cx| this.editor.read(cx).text().to_string());
+        wait(cx, "panel", |cx| cx.update(|_, cx| cx.global::<Plugins>().panels().len() == 1));
+        let block = |cx: &mut gpui::VisualTestContext| workspace.read_with(cx, |this, cx| this.editor.read(cx).plugin_drawings());
+        wait(cx, "tasks", |cx| block(cx).first().is_some_and(|json| json.contains("here") && json.contains("there")));
+        workspace.read_with(cx, |this, _| assert_eq!(this.error, None));
+
+        // A click in the block ticks the task in the other note, and it goes from the block.
+        let json: serde_json::Value = serde_json::from_str(&block(cx)[0]).unwrap();
+        let clicks: Vec<u64> = json["children"].as_array().unwrap().iter().map(|note| note["children"][1]["click"].as_u64().unwrap()).collect();
+        workspace.update(cx, |this, cx| this.editor.update(cx, |editor, cx| editor.click_block(clicks[1], cx)));
+        wait(cx, "ticked task", |_| fs::read_to_string(notes.join("B.md")).unwrap() == "- [x] there");
+cx.run_until_parked(); std::thread::sleep(Duration::from_millis(300)); cx.run_until_parked(); eprintln!("{:?} {:?}", block(cx), workspace.read_with(cx, |this, _| this.error.clone()));
+        wait(cx, "shorter list", |cx| !block(cx)[0].contains("there"));
+        // One in the open note changes in the editor, as an undo step.
+        let json: serde_json::Value = serde_json::from_str(&block(cx)[0]).unwrap();
+        let click = json["children"][0]["children"][1]["click"].as_u64().unwrap();
+        workspace.update(cx, |this, cx| this.editor.update(cx, |editor, cx| editor.click_block(click, cx)));
+        wait(cx, "change here", |cx| text(cx).ends_with("- [x] here"));
+        wait(cx, "empty list", |cx| block(cx)[0].contains("No tasks"));
+        cx.simulate_keystrokes("secondary-z");
+        assert!(text(cx).ends_with("- [ ] here"));
+
+        cx.simulate_keystrokes("secondary-k");
+        cx.simulate_input("asks: shout");
+        cx.simulate_keystrokes("enter");
+        wait(cx, "question", |cx| workspace.read_with(cx, |this, _| this.palette.is_some()));
+        cx.simulate_input("hey: https://x.y");
+        cx.simulate_keystrokes("enter");
+        wait(cx, "answer", |cx| text(cx).contains("HEY: HTTPS://X.Y"));
+
+        // Turned off, its block is code again and its commands are gone.
+        cx.update(|_, cx| cx.update_global::<Plugins, _>(|plugins, cx| plugins.turn("tasks", false, cx)).unwrap());
+        cx.run_until_parked();
+        assert!(block(cx).is_empty());
+        assert!(!cx.update(|_, cx| commands::plugins(cx).iter().any(|command| command.name.starts_with("tasks"))));
+        assert!(!fs::read_to_string(folder.join("plugins/approved.json")).unwrap().contains("tasks"));
+        workspace.read_with(cx, |this, _| assert_eq!(this.error, None));
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[gpui::test]
+    fn a_stuck_plugin_does_not_hold_up_typing(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let folder = temp("stuck");
+        fs::write(folder.join("A.md"), "Some words here.\n".repeat(6000)).unwrap();
+        let stuck = "export default class extends Plugin { onload() {
+            this.addCommand({ name: 'Hang', run: () => { while (true) {} } });
+        } }";
+        let panel = "export default class extends Plugin { onload() { this.addPanel('Words', note => note.text.split(/\\s+/).length); } }";
+        let plugins: Vec<_> = (0..10).map(|ix| (format!("p{ix}"), if ix == 0 { stuck } else { panel })).collect();
+        let plugins: Vec<_> = plugins.iter().map(|(id, source)| (id.as_str(), serde_json::json!([]), source.to_string())).collect();
+        add_plugins(&folder, &plugins);
+        let (workspace, cx) = cx.add_window_view(|window, cx| {
+            commands::bind_keys(cx);
+            Workspace::new(Some(folder.clone()), Some(folder.join("A.md")), folder.join("drafts"), window, cx)
+        });
+        let time = |cx: &mut gpui::VisualTestContext| {
+            let mut took: Vec<Duration> = (0..30).map(|_| {
+                let start = Instant::now();
+                cx.simulate_input("x");
+                let took = start.elapsed();
+                // Every pause is long enough for the plugins to be told.
+                cx.executor().advance_clock(TELL_DELAY);
+                took
+            }).collect();
+            took.sort();
+            (took[15], took[29])
+        };
+        cx.update(|_, cx| cx.update_global::<Plugins, _>(|plugins, _| plugins.installed.clear()));
+        cx.run_until_parked();
+        let without = time(cx);
+        workspace.update(cx, |this, cx| this.reload_plugins(cx));
+        wait(cx, "panels", |cx| cx.update(|_, cx| cx.global::<Plugins>().panels().len() == 9));
+        workspace.update(cx, |this, cx| this.call_plugin("p0", serde_json::json!({ "kind": "command", "index": 0 }), cx));
+        let with = time(cx);
+        eprintln!("a keystroke in 100 KB, median and longest: {without:?} without plugins, {with:?} with nine counting and one stuck");
+        // The stuck one runs for five seconds.
+        assert!(with.0 < without.0 * 2 + Duration::from_millis(20), "{with:?} against {without:?}");
+        assert!(with.1 < Duration::from_secs(1));
         fs::remove_dir_all(folder).unwrap();
     }
 }

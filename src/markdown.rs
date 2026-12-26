@@ -9,7 +9,7 @@ use crate::{
     script::{Language, Script},
     syntax::{self, Token},
 };
-use std::ops::Range;
+use std::{ops::Range, sync::Arc};
 
 /// The markdown Noted understands; the editor, grammar checking and export all parse with it.
 pub const OPTIONS: Options = Options::ENABLE_STRIKETHROUGH
@@ -85,8 +85,10 @@ pub struct Line {
     /// The list marker on this line and its source offset.
     pub marker: Option<(Marker, usize)>,
     pub images: Vec<Image>,
-    /// Source of the closed ```` ```mermaid ```` block this line closes, drawn beneath it.
-    pub diagram: Option<std::sync::Arc<str>>,
+    /// Source of the closed ```` ```mermaid ```` block this line closes, drawn beneath it. Or of one that a
+    /// plugin draws, whose language is then `plugin`.
+    pub diagram: Option<Arc<str>>,
+    pub plugin: Option<Arc<str>>,
     /// Distances to the opening and closing fence, unchanged by edits above the block.
     pub diagram_rows: Option<(usize, usize)>,
     /// Runnable code from the fenced block this line opens.
@@ -117,6 +119,8 @@ pub struct Doc {
     pub lines: Vec<Line>,
     pub links: Vec<Link>,
     pub words: usize,
+    /// The languages of code blocks that plugins draw.
+    pub languages: Arc<[String]>,
 }
 
 /// A run of source text that appears verbatim on screen (tabs are widened, so lengths can differ).
@@ -157,9 +161,14 @@ struct Builder<'a> {
 }
 
 pub fn parse(src: &str) -> Doc {
+    parse_with(src, Arc::default())
+}
+
+/// Parses text in which plugins draw the code blocks in some `languages`.
+pub fn parse_with(src: &str, languages: Arc<[String]>) -> Doc {
     let mut builder = Builder {
         src,
-        doc: plain(src),
+        doc: Doc { languages, ..plain(src) },
         markers: Vec::new(),
         code_columns: Vec::new(),
     };
@@ -179,7 +188,7 @@ pub fn update(doc: &mut Doc, src: &str, edit: Range<usize>, removed: &str) {
     // Reference definitions and some HTML blocks reach across blank lines.
     let global = |text: &str| text.contains("]:") || raw_html(text);
     if global(src) || global(removed) {
-        *doc = parse(src);
+        *doc = parse_with(src, doc.languages.clone());
         return;
     }
     let delta = edit.len() as isize - removed.len() as isize;
@@ -211,11 +220,11 @@ pub fn update(doc: &mut Doc, src: &str, edit: Range<usize>, removed: &str) {
         Some(line) => (line.start, line.start.wrapping_add_signed(delta), line.end.wrapping_add_signed(delta)),
         None => (usize::MAX, src.len(), src.len()),
     };
-    let mut region = parse(&src[start..parsed_end]);
+    let mut region = parse_with(&src[start..parsed_end], doc.languages.clone());
     if b < doc.lines.len() {
         let Some(next) = region.lines.pop() else { unreachable!("a parse has at least one line") };
         if code(&next) || next.quotes > 0 || next.indent > 0 {
-            *doc = parse(src);
+            *doc = parse_with(src, doc.languages.clone());
             return;
         }
         region.links.retain(|link| link.range.start < next.start);
@@ -280,6 +289,7 @@ pub fn plain(src: &str) -> Doc {
             marker: None,
             images: Vec::new(),
             diagram: None,
+            plugin: None,
             diagram_rows: None,
             script: None,
             spans: Vec::new(),
@@ -289,7 +299,7 @@ pub fn plain(src: &str) -> Doc {
         utf16 += text.encode_utf16().count() + 1;
         line
     });
-    Doc { lines: lines.collect(), links: Vec::new(), words: 0 }
+    Doc { lines: lines.collect(), links: Vec::new(), words: 0, languages: Arc::default() }
 }
 
 impl Builder<'_> {
@@ -629,10 +639,12 @@ impl Builder<'_> {
         let closed = last > first && bar >= 3;
         if closed {
             self.hide(closing.start + text.len() - bar..closing.end, reveal, "");
-            if lang == "mermaid" {
+            let plugin = self.doc.languages.iter().any(|language| language == lang);
+            if lang == "mermaid" || plugin {
                 let body = self.src[self.doc.lines[first].end + 1..closing.start].trim_end();
-                if !body.trim().is_empty() {
+                if plugin || !body.trim().is_empty() {
                     self.doc.lines[last].diagram = Some(body.into());
+                    self.doc.lines[last].plugin = plugin.then(|| lang.into());
                     for (before, line) in self.doc.lines[first..=last].iter_mut().enumerate() {
                         line.diagram_rows = Some((before, last - first - before));
                     }
@@ -1121,6 +1133,21 @@ mod tests {
         for src in ["```sh\necho hi\n```", "````js\nconsole.log(42);\n```", "```js\n// Unclosed ```"] {
             assert!(parse(src).lines.iter().all(|line| line.script.is_none()));
         }
+    }
+
+    #[test]
+    fn plugins_draw_blocks_in_their_languages() {
+        let languages: std::sync::Arc<[String]> = [String::from("tasks")].into();
+        let text = "a\n\n```tasks\nopen\n```\n\n```tasks\n```\n\n```other\nx\n```";
+        let drawn = |doc: &Doc| doc.lines.iter().filter_map(|line| Some((line.plugin.clone()?.to_string(), line.diagram.clone()?.to_string()))).collect::<Vec<_>>();
+        let expected = [("tasks".to_string(), "open".to_string()), ("tasks".into(), String::new())];
+        let mut doc = parse_with(text, languages);
+        assert_eq!(drawn(&doc), expected);
+        assert_eq!(drawn(&parse(text)), []);
+        // An edit elsewhere keeps them.
+        let edited = text.replacen('a', "ab", 1);
+        update(&mut doc, &edited, 1..2, "");
+        assert_eq!(drawn(&doc), expected);
     }
 
     #[test]

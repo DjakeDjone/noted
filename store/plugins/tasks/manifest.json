@@ -1,0 +1,11 @@
+{
+  "id": "tasks",
+  "name": "Tasks",
+  "version": "1.0.0",
+  "description": "Collects tasks from all your notes in a tasks code block. Tick one there and it's ticked in its note.",
+  "author": "Noted",
+  "permissions": [
+    "notes:read",
+    "notes:write"
+  ]
+}

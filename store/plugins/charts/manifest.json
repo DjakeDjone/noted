@@ -1,0 +1,8 @@
+{
+  "id": "charts",
+  "name": "Charts",
+  "version": "1.0.0",
+  "description": "Draws bar, line and pie charts from a few lines of text in a chart code block.",
+  "author": "Noted",
+  "permissions": []
+}

@@ -2,10 +2,10 @@
 //! dragged around, which jiggles the boxes connected to them; where they were put is kept in the
 //! block as a `%% layout:` comment. Other kinds become a picture in the theme's colors.
 
-use crate::{fonts, theme};
+use crate::{fonts, plugins::view::Drawing, theme};
 use gpui::{
     App, AppContext, Asset, BoxShadow, Bounds, CursorStyle, Div, InteractiveElement, MouseButton,
-    MouseDownEvent, ParentElement, PathBuilder, Pixels, Point, RenderImage, Rgba, Size, Styled, Window,
+    MouseDownEvent, ParentElement, PathBuilder, Pixels, Point, RenderImage, Rgba, SharedString, Size, Styled, Window,
     canvas, div, point, prelude::FluentBuilder, px, relative, rgb, size,
 };
 use image::{Frame, ImageBuffer};
@@ -42,6 +42,8 @@ pub fn palette() -> [u32; 8] {
 pub enum Drawn {
     Graph(Arc<Graph>),
     Picture(Arc<RenderImage>, Size<f32>),
+    /// What the plugin with this id drew for a code block of its own.
+    Plugin(SharedString, Arc<Drawing>),
 }
 
 /// A diagram, or `None` while its source doesn't parse.
@@ -68,8 +70,17 @@ fn draw(src: &str, palette: [u32; 8]) -> Option<Drawn> {
     let svg = mermaid_rs_renderer::render_svg(&layout, &theme, &config);
     // The page shows through instead of the backdrop, since a translucent window isn't the theme's color.
     let svg = svg.replacen(&format!("fill=\"{}\"/>", theme.background), "fill=\"none\"/>", 1);
-    let tree = usvg::Tree::from_str(&svg, &OPTIONS).ok()?;
+    let (image, shown) = rasterize(&svg, f32::INFINITY)?;
+    Some(Drawn::Picture(image, shown))
+}
+
+/// Draws SVG as a picture, and returns it with its size. `None` if it's invalid, or a side is longer than `max`.
+pub fn rasterize(svg: &str, max: f32) -> Option<(Arc<RenderImage>, Size<f32>)> {
+    let tree = usvg::Tree::from_str(svg, &OPTIONS).ok()?;
     let shown = size(tree.size().width(), tree.size().height());
+    if shown.width.max(shown.height) > max {
+        return None;
+    }
     let mut pixmap = tiny_skia::Pixmap::new((shown.width * SCALE).ceil() as u32, (shown.height * SCALE).ceil() as u32)?;
     resvg::render(&tree, tiny_skia::Transform::from_scale(SCALE, SCALE), &mut pixmap.as_mut());
     let mut buffer = ImageBuffer::from_raw(pixmap.width(), pixmap.height(), pixmap.take())?;
@@ -82,7 +93,7 @@ fn draw(src: &str, palette: [u32; 8]) -> Option<Drawn> {
             }
         }
     }
-    Some(Drawn::Picture(Arc::new(RenderImage::new([Frame::new(buffer)])), shown))
+    Some((Arc::new(RenderImage::new([Frame::new(buffer)])), shown))
 }
 
 /// The diagram as SVG for an exported page, in mermaid's light colors, or `None` if it doesn't parse.

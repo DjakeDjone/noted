@@ -7,7 +7,7 @@ on:
     tags: ["v*"]
     branches: [main]
     # Not checked for tags.
-    paths-ignore: ["**.md", "autocomplete/**"]
+    paths-ignore: ["**.md", "autocomplete/**", "store/**"]
 
 # A newer push to main replaces a build still running for it; a release always finishes.
 concurrency:

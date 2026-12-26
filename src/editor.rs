@@ -8,11 +8,17 @@ use crate::{
     markdown::{self, Block, Callout, Display, Doc, Line, Marker},
     notes::{self, Entry},
     palette::{self, Heading, opening},
+    plugins::{
+        Plugins,
+        engine::Highlight,
+        view::{self, Click, Drawing},
+    },
     script::Language,
     syntax::Token,
     table::{self, Table},
     theme::{self, px},
 };
+use futures::FutureExt as _;
 use gpui::{prelude::*, *};
 use std::{
     collections::HashMap,
@@ -26,8 +32,8 @@ use std::{
 };
 use unicode_segmentation::UnicodeSegmentation;
 
-const COLUMN: f32 = 720.;
-const GUTTER: f32 = 48.;
+pub const COLUMN: f32 = 720.;
+pub const GUTTER: f32 = 48.;
 const INDENT: f32 = 28.;
 const QUOTE: f32 = 22.;
 const QUOTE_PADDING: f32 = 9.;
@@ -182,6 +188,24 @@ pub enum EditorEvent {
     Changed,
     OpenLink { target: String, wiki: bool },
     Failed(String),
+    /// A click in the drawing of a plugin's code block.
+    PluginClick { plugin: SharedString, view: String, click: u64 },
+}
+
+/// How long to wait for a pause in typing before a plugin draws a changed code block again.
+const BLOCK_DELAY: Duration = Duration::from_millis(150);
+/// A plugin that takes longer to draw leaves a note in place of its block, so that what's below shows.
+const BLOCK_PATIENCE: Duration = Duration::from_millis(400);
+
+/// A code block that a plugin draws: what its drawing is of, and the pending one.
+struct PluginBlock {
+    /// Stays the same while the block is edited and moves.
+    id: usize,
+    language: Arc<str>,
+    source: Arc<str>,
+    colors: [u32; 8],
+    round: usize,
+    _drawing: Task<()>,
 }
 
 /// The list under a `:name`, a `[[link` or a `[link](path` being typed.
@@ -283,6 +307,13 @@ pub struct Editor {
     resize: Option<Resize>,
     /// The last diagram drawn under each line, shown while a changed one renders or doesn't parse.
     diagrams: HashMap<usize, Drawn>,
+    /// The code blocks plugins draw, by the same line.
+    blocks: HashMap<usize, PluginBlock>,
+    last_block: usize,
+    /// Goes up when plugins' blocks may look different for the same source.
+    round: usize,
+    /// What each plugin highlights, by its id, sorted.
+    highlights: HashMap<SharedString, Vec<(Range<usize>, Highlight)>>,
     /// The springs of each flowchart, by the line it's drawn under.
     shakes: HashMap<usize, Shake>,
     shaking: Option<Shaking>,
@@ -313,7 +344,7 @@ pub struct Editor {
     inset: f32,
     /// Width of a single-line field of plain text. `None` for a note.
     field: Option<f32>,
-    placeholder: &'static str,
+    placeholder: SharedString,
     /// Directory that image paths are relative to.
     directory: PathBuf,
     /// The open note, and the undo steps of the others opened before.
@@ -420,6 +451,10 @@ impl Editor {
             drag: None,
             resize: None,
             diagrams: HashMap::new(),
+            blocks: HashMap::new(),
+            last_block: 0,
+            round: 0,
+            highlights: HashMap::new(),
             shakes: HashMap::new(),
             shaking: None,
             script_run: None,
@@ -441,7 +476,7 @@ impl Editor {
             focus: cx.focus_handle(),
             inset,
             field: None,
-            placeholder: "Start writing…",
+            placeholder: "Start writing…".into(),
             directory: PathBuf::new(),
             path: PathBuf::new(),
             histories: HashMap::new(),
@@ -460,13 +495,15 @@ impl Editor {
     }
 
     /// A single-line field of plain text.
-    pub fn field(width: f32, placeholder: &'static str, cx: &mut Context<Self>) -> Self {
-        Self { field: Some(width), placeholder, ..Self::new(0., cx) }
+    pub fn field(width: f32, placeholder: impl Into<SharedString>, cx: &mut Context<Self>) -> Self {
+        Self { field: Some(width), placeholder: placeholder.into(), ..Self::new(0., cx) }
     }
 
     pub fn set_inset(&mut self, inset: f32, cx: &mut Context<Self>) {
-        self.inset = inset;
-        cx.notify();
+        if self.inset != inset {
+            self.inset = inset;
+            cx.notify();
+        }
     }
 
     pub fn set_directory(&mut self, directory: PathBuf) {
@@ -474,7 +511,7 @@ impl Editor {
     }
 
     fn parse(&self, text: &str) -> Doc {
-        if self.field.is_some() { markdown::plain(text) } else { markdown::parse(text) }
+        if self.field.is_some() { markdown::plain(text) } else { markdown::parse_with(text, self.doc.languages.clone()) }
     }
 
     pub fn text(&self) -> &str {
@@ -538,7 +575,9 @@ impl Editor {
         self.goal_x = None;
         self.drag = None;
         self.resize = None;
-        (self.shaking, self.shakes, self.diagrams) = (None, HashMap::new(), HashMap::new());
+        self.forget_drawings(cx);
+        (self.shaking, self.shakes) = (None, HashMap::new());
+        self.highlights.clear();
         self.script_run = None;
         self.stop_swipe();
         self.thumb_drag = None;
@@ -557,9 +596,86 @@ impl Editor {
         cx.notify();
     }
 
+    /// Plugins now draw the code blocks in these languages.
+    pub fn set_languages(&mut self, languages: Arc<[String]>, cx: &mut Context<Self>) {
+        if self.doc.languages == languages {
+            return;
+        }
+        self.doc = markdown::parse_with(&self.text, languages);
+        self.forget_drawings(cx);
+        self.list.shaped.clear();
+        cx.notify();
+    }
+
+    fn forget_drawings(&mut self, cx: &mut Context<Self>) {
+        self.blocks.clear();
+        for (_, drawn) in self.diagrams.drain() {
+            if let Drawn::Plugin(_, drawing) = drawn {
+                drawing.forget(cx);
+            }
+        }
+    }
+
+    /// Has plugins draw their code blocks again, as notes they're about may have changed.
+    pub fn redraw_blocks(&mut self, cx: &mut Context<Self>) {
+        self.round += 1;
+        if !self.blocks.is_empty() {
+            cx.notify();
+        }
+    }
+
+    /// Shows what a plugin highlights, unless the text changed since. No ranges take its highlights away.
+    pub fn set_highlights(&mut self, plugin: SharedString, base: &str, found: Vec<(Range<usize>, Highlight)>, cx: &mut Context<Self>) {
+        if self.highlights.get(&plugin).map_or(&[][..], Vec::as_slice) == found {
+            return;
+        }
+        if found.is_empty() {
+            self.highlights.remove(&plugin);
+        } else if self.text == base {
+            self.highlights.insert(plugin, found);
+        }
+        cx.notify();
+    }
+
+    /// Drops the highlights of plugins that aren't among `running`.
+    pub fn keep_highlights(&mut self, running: impl Fn(&str) -> bool) {
+        self.highlights.retain(|plugin, _| running(plugin));
+    }
+
+    /// Changes the text as one undo step, unless it isn't `base` anymore: then a plugin was too slow.
+    pub fn apply(&mut self, base: &str, text: String, selection: Option<Range<usize>>, cx: &mut Context<Self>) -> bool {
+        if self.text != base {
+            return false;
+        }
+        self.reload(text, cx);
+        if let Some(selection) = selection {
+            self.select(self.clamp(selection.start.min(self.text.len())), self.clamp(selection.end.min(self.text.len())), cx);
+        }
+        true
+    }
+
     /// The open note was saved somewhere else and is now at `path`.
     pub fn set_path(&mut self, path: PathBuf) {
         self.path = path;
+    }
+
+    /// The JSON of what plugins drew in this note, from top to bottom.
+    #[cfg(test)]
+    pub fn plugin_drawings(&self) -> Vec<String> {
+        let mut drawn: Vec<_> = self.diagrams.iter().filter_map(|(ix, drawn)| match drawn {
+            Drawn::Plugin(_, drawing) => Some((ix, drawing.json().to_string())),
+            _ => None,
+        }).collect();
+        drawn.sort();
+        drawn.into_iter().map(|(_, json)| json).collect()
+    }
+
+    /// As when the part with this id in the only plugin's block is clicked.
+    #[cfg(test)]
+    pub fn click_block(&mut self, click: u64, cx: &mut Context<Self>) {
+        let (last, block) = self.blocks.iter().next().unwrap();
+        let Some(Drawn::Plugin(plugin, _)) = self.diagrams.get(last) else { panic!() };
+        cx.emit(EditorEvent::PluginClick { plugin: plugin.clone(), view: block.id.to_string(), click });
     }
 
     /// Selects a range and scrolls to it.
@@ -1074,6 +1190,12 @@ impl Editor {
             let at = &mut mistake.range;
             *at = at.start.wrapping_add_signed(moved)..at.end.wrapping_add_signed(moved);
         }
+        for found in self.highlights.values_mut() {
+            found.retain(|(at, _)| at.end < range.start || at.start > range.end);
+            for (at, _) in found.iter_mut().filter(|(at, _)| at.start > range.end) {
+                *at = at.start.wrapping_add_signed(moved)..at.end.wrapping_add_signed(moved);
+            }
+        }
         self.check_grammar(cx);
         let added = new.matches('\n').count();
         if last > first || added > 0 {
@@ -1084,6 +1206,7 @@ impl Editor {
                 self.doc.lines.get(to)?.diagram.as_ref().map(|_| to)
             };
             self.diagrams = self.diagrams.drain().filter_map(|(ix, drawn)| Some((moved(ix)?, drawn))).collect();
+            self.blocks = self.blocks.drain().filter_map(|(ix, block)| Some((moved(ix)?, block))).collect();
             self.shakes = self.shakes.drain().filter_map(|(ix, shake)| Some((moved(ix)?, shake))).collect();
         }
         self.goal_x = None;
@@ -2543,6 +2666,10 @@ impl Editor {
     /// The diagram drawn under line `last`, and whether it's drawn from the current source.
     fn drawn(&mut self, last: usize, window: &mut Window, cx: &mut Context<Self>) -> (Option<Drawn>, bool) {
         let Some(src) = self.doc.lines[last].diagram.clone() else { return (None, false) };
+        if let Some(language) = self.doc.lines[last].plugin.clone() {
+            self.draw_block(last, language, src, cx);
+            return (self.diagrams.get(&last).cloned(), true);
+        }
         match window.use_asset::<Diagram>(&(src, diagram::palette()), cx) {
             Some(Some(drawn)) => {
                 self.diagrams.insert(last, drawn.clone());
@@ -2552,6 +2679,62 @@ impl Editor {
             // Never flash the source on a cold load. A parse failure above reveals it.
             None => (self.diagrams.get(&last).cloned(), true),
         }
+    }
+
+    /// Asks a plugin to draw the code block above line `last`, unless its drawing is up to date or on the way.
+    fn draw_block(&mut self, last: usize, language: Arc<str>, source: Arc<str>, cx: &mut Context<Self>) {
+        let (round, colors) = (self.round, diagram::palette());
+        let old = self.blocks.get(&last).filter(|block| block.language == language);
+        if old.is_some_and(|block| block.source == source && block.round == round && block.colors == colors) {
+            return;
+        }
+        let delay = if old.is_some_and(|block| block.source != source) { BLOCK_DELAY } else { Duration::ZERO };
+        let id = old.map_or(self.last_block + 1, |block| block.id);
+        self.last_block = self.last_block.max(id);
+        let (wanted, drawn) = (language.clone(), source.clone());
+        // Replacing the task drops the request before it, which the plugin then skips.
+        let drawing = cx.spawn(async move |this, cx| {
+            if !delay.is_zero() {
+                cx.background_executor().timer(delay).await;
+            }
+            let asked = cx.update(|cx| cx.try_global::<Plugins>()?.draw(&wanted, drawn, id.to_string()));
+            let Ok(Some((plugin, mut reply))) = asked else { return };
+            let mut patience = cx.background_executor().timer(BLOCK_PATIENCE).fuse();
+            let answer = futures::select_biased! {
+                answer = reply => answer,
+                _ = patience => {
+                    this.update(cx, |this, cx| {
+                        if this.block_line(id).is_some_and(|last| !this.diagrams.contains_key(&last)) {
+                            this.show_block(id, plugin.clone(), Arc::new(view::message("Drawing…", false)), cx);
+                        }
+                    }).ok();
+                    reply.await
+                }
+            };
+            let drawing = match answer {
+                Ok(Ok(drawing)) => drawing,
+                Ok(Err(error)) => Arc::new(view::message(&error, true)),
+                // It was turned off, or stopped for being too slow.
+                Err(_) => Arc::new(view::message("The plugin for this block isn't running", true)),
+            };
+            this.update(cx, |this, cx| this.show_block(id, plugin, drawing, cx)).ok();
+        });
+        self.blocks.insert(last, PluginBlock { id, language, source, colors, round, _drawing: drawing });
+    }
+
+    /// The line a plugin's block is drawn under: edits may have moved it since it was asked for.
+    fn block_line(&self, id: usize) -> Option<usize> {
+        self.blocks.iter().find(|(_, block)| block.id == id).map(|(ix, _)| *ix)
+    }
+
+    fn show_block(&mut self, id: usize, plugin: SharedString, drawing: Arc<Drawing>, cx: &mut Context<Self>) {
+        let Some(last) = self.block_line(id) else { return };
+        let old = match self.diagrams.remove(&last) {
+            Some(Drawn::Plugin(_, old)) => Some(old),
+            _ => None,
+        };
+        self.diagrams.insert(last, Drawn::Plugin(plugin, drawing.replacing(old.as_ref(), cx)));
+        cx.notify();
     }
 
     fn render_diagram(&mut self, last: usize, drawn: Drawn, room: Pixels, window: &mut Window, cx: &mut Context<Self>) -> Div {
@@ -2587,6 +2770,16 @@ impl Editor {
                     }))
                 };
                 shake.render(scale, grab).into_any_element()
+            }
+            Drawn::Plugin(plugin, drawing) => {
+                let view = self.blocks.get(&last).map_or(String::new(), |block| block.id.to_string());
+                let editor = cx.weak_entity();
+                let click: Click = Rc::new(move |click, _, cx| {
+                    let event = EditorEvent::PluginClick { plugin: plugin.clone(), view: view.clone(), click };
+                    editor.update(cx, |_, cx| cx.emit(event)).ok();
+                });
+                let width = self.column(window);
+                return div().w_full().py(px(8.)).text_size(px(14.5)).line_height(px(22.)).child(drawing.render(("block", last), width, &click));
             }
         };
         // Centered on the column even when wider than it.
@@ -2850,6 +3043,13 @@ impl Editor {
                 shaped.rects(shaped.display.to_display(mistake.start)..shaped.display.to_display(end))
             })
             .collect();
+        let highlighted: Vec<_> = self.highlights.values().flat_map(|found| {
+            let first = found.partition_point(|(range, _)| range.end < line.start);
+            found[first..].iter().take_while(|(range, _)| range.start < line.end).filter(|(range, _)| range.end > line.start)
+        }).flat_map(|(range, style)| {
+            let shown = shaped.display.to_display(range.start.max(line.start))..shaped.display.to_display(range.end.min(line.end));
+            shaped.rects(shown).into_iter().map(|rect| (rect, *style))
+        }).collect();
         // While dragging the selection, the caret shows where it will land.
         let moving = self.drag.as_ref().filter(|drag| drag.moving);
         let head = moving.map_or(self.head, |drag| drag.over);
@@ -3012,7 +3212,7 @@ impl Editor {
                 .top(shaped.origin.y + (shaped.line_height - px(27.)) / 2.)
                 .left(shaped.origin.x)
                 .text_color(theme::muted())
-                .child(self.placeholder)
+                .child(self.placeholder.clone())
                 .when(self.field.is_none(), |this| this.w(column).child(self.empty_actions(cx)))
         });
         let editor = cx.entity();
@@ -3086,6 +3286,19 @@ impl Editor {
                         size(rect.size.width + px(4.), rect.size.height - px(6.)),
                     );
                     window.paint_quad(fill(at(pill), Hsla::from(theme::code()).opacity(0.1)).corner_radii(px(4.)));
+                }
+                for (rect, style) in highlighted {
+                    let accent = Hsla::from(theme::accent());
+                    match style {
+                        Highlight::Background => {
+                            let mark = Bounds::new(rect.origin + point(px(-1.), px(2.)), size(rect.size.width + px(2.), rect.size.height - px(4.)));
+                            window.paint_quad(fill(at(mark), accent.opacity(0.22)).corner_radii(px(3.)));
+                        }
+                        Highlight::Underline => {
+                            let mark = Bounds::new(rect.origin + point(px(0.), rect.size.height - px(4.)), size(rect.size.width, px(2.)));
+                            window.paint_quad(fill(at(mark), accent.opacity(0.7)));
+                        }
+                    }
                 }
                 for rect in flashed {
                     let rect = Bounds::new(

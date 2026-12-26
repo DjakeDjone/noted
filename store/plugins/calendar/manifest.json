@@ -1,0 +1,11 @@
+{
+  "id": "calendar",
+  "name": "Calendar",
+  "version": "1.0.0",
+  "description": "A month in the side panel. Click a day to open its daily note, or to start one.",
+  "author": "Noted",
+  "permissions": [
+    "notes:read",
+    "notes:write"
+  ]
+}

@@ -1,0 +1,6 @@
+name     = "noted-plugins"
+type     = "binary"
+domain   = "noted-plugins.fri3dl.dev"
+build    = "CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags=-s -o dist/app ."
+artifact = "dist/app"
+health   = "/health"

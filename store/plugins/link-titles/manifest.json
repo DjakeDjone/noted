@@ -1,0 +1,10 @@
+{
+  "id": "link-titles",
+  "name": "Link titles",
+  "version": "1.0.0",
+  "description": "Turns bare web addresses into links with the page's title. It only contacts the sites you run it on.",
+  "author": "Noted",
+  "permissions": [
+    "network"
+  ]
+}

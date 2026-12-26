@@ -29,3 +29,17 @@ cargo run --release -- ~/notes           # a folder: adds it to the sidebar, whi
 - Rich format support (mermaid, code syntax highlighting…)
 - Grammar checking for German and English
 - Emoji support via picker (just write `:`)
+- Plugins: commands, panels, code blocks and highlights, each running apart from the editor so typing stays fast
+
+## Plugins
+
+Open the menu with Ctrl+K and choose **Plugins** to install some from the [store](https://noted-plugins.fri3dl.dev),
+such as a calendar, charts, templates, or a list of the tasks in all your notes. Before installing, Noted shows what
+a plugin may do. [Write your own](https://noted-plugins.fri3dl.dev/docs) in JavaScript.
+
+The store is the Go program in [store/](store/), with its plugins in `store/plugins/`. To try it with the app:
+
+```sh
+cd store && go run .
+NOTED_PLUGIN_STORE=http://localhost:8080 noted
+```

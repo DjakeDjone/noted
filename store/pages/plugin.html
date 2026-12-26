@@ -1,0 +1,20 @@
+{{template "head"}}
+<title>{{.Name}} – Noted plugins</title>
+<meta name="description" content="{{.Description}}">
+<main>
+  <h1>{{.Name}}</h1>
+  <p>{{.Description}}</p>
+  <p class="muted">Version {{.Version}}, by {{.Author}}</p>
+  <h2>What it can do</h2>
+  <ul>
+    <li>See and change the open note</li>
+    {{- range .Permissions}}
+    <li>{{can .}}</li>
+    {{- end}}
+  </ul>
+  <h2>Source</h2>
+  <details>
+    <summary>Show main.js</summary>
+    <pre><code>{{.Main}}</code></pre>
+  </details>
+</main>

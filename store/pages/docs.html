@@ -1,0 +1,108 @@
+{{template "head"}}
+<title>Write a Noted plugin</title>
+<meta name="description" content="How to write a plugin for Noted, and the API it can use.">
+<main>
+  <h1>Write a plugin</h1>
+  <p>A plugin is a folder with two files. In Noted, choose <strong>Plugins</strong> in the Ctrl+K menu, then <strong>Open folder</strong>, and create <code>hello/</code> there.</p>
+  <p><code>manifest.json</code>. The <code>id</code> is the folder's name:</p>
+  <pre><code>{
+  "id": "hello",
+  "name": "Hello",
+  "version": "1.0.0",
+  "description": "Says hello.",
+  "author": "You",
+  "permissions": []
+}</code></pre>
+  <p><code>main.js</code>:</p>
+  <pre><code>export default class extends Plugin {
+  onload() {
+    this.addCommand({
+      name: "Say hello",
+      run: editor =&gt; editor.replaceSelection("Hello!"),
+    });
+  }
+}</code></pre>
+  <p>Choose <strong>Reload plugins</strong> in the menu, and turn it on under <strong>Plugins</strong>. Reload again after each change. <code>console.log</code> prints to the terminal Noted was started from.</p>
+
+  <h2>How plugins run</h2>
+  <p>Each plugin has its own JavaScript engine on its own thread, so it can't slow down typing. There is no HTML page, Node or <code>import</code>, and no timers. Calls such as <code>this.fetch</code> return their result directly; <code>await</code> works but isn't needed.</p>
+  <p>A command or click may compute for 5 seconds, everything else for 1. After three overruns the plugin is stopped. Waiting for files or the network doesn't count. A plugin can use 64 MB of memory.</p>
+
+  <h2>Permissions</h2>
+  <p>Every plugin can see and change the open note. For more, list these in the manifest; people see them before they install it.</p>
+  <div class="table"><table>
+    <tr><th>Permission<th>Allows
+    <tr><td><code>notes:read</code><td>{{can "notes:read"}}
+    <tr><td><code>notes:write</code><td>{{can "notes:write"}}
+    <tr><td><code>network</code><td>{{can "network"}}
+  </table></div>
+
+  <h2>Commands</h2>
+  <p><code>this.addCommand({ name, run })</code> adds a command to the menu. <code>run</code> gets the open note as <code>editor</code>:</p>
+  <div class="table"><table>
+    <tr><th>Part<th>What it is
+    <tr><td><code>text</code>, <code>selection</code><td>The whole text, and <code>{ from, to }</code> in it. Assign to either to change it.
+    <tr><td><code>path</code>, <code>name</code><td>The note's file and name
+    <tr><td><code>getSelection()</code><td>The selected text
+    <tr><td><code>replaceSelection(text)</code><td>Replaces it and puts the caret after it
+    <tr><td><code>replaceRange(text, from, to)</code><td>Replaces a part of the text
+  </table></div>
+  <p>All changes become one undo step when the command is done. If the note changed in the meantime, they are dropped and Noted says so. <code>this.clearCommands()</code> removes the plugin's commands, to add others.</p>
+
+  <h2>Panels</h2>
+  <p><code>this.addPanel(title, draw)</code> adds a panel beside the note. <code>draw(note)</code> runs after each pause in typing and each click, and returns what to show:</p>
+  <pre><code>this.addPanel("Lines", note =&gt; ui.column(
+  ui.text(`${note.text.split("\n").length} lines`, { bold: true }),
+  ui.button("Shout", editor =&gt; { editor.text = editor.text.toUpperCase(); }),
+));</code></pre>
+  <div class="table"><table>
+    <tr><th>Part<th>Shows
+    <tr><td><code>ui.text(text, { bold, muted, heading })</code><td>Text. A plain string works too.
+    <tr><td><code>ui.button(label, onClick, { active, muted })</code><td>A button. <code>onClick</code> gets the <code>editor</code>, like a command.
+    <tr><td><code>ui.link(label, onClick)</code><td>A link
+    <tr><td><code>ui.checkbox(checked, label, onClick)</code><td>A checkbox
+    <tr><td><code>ui.progress(value)</code><td>A bar, from 0 to 1
+    <tr><td><code>ui.row(…)</code>, <code>ui.column(…)</code>, <code>ui.grid(columns, …)</code><td>Parts side by side, below each other, or in equal columns
+    <tr><td><code>ui.table(header, rows)</code><td>A table
+    <tr><td><code>ui.svg(source)</code><td>A picture, up to 2048 px wide and high
+    <tr><td><code>ui.colors</code><td>The theme's colors for SVG: <code>text</code>, <code>heading</code>, <code>soft</code>, <code>muted</code>, <code>accent</code>, <code>background</code>, <code>surface</code>, <code>outline</code>, <code>error</code>
+  </table></div>
+
+  <h2>Code blocks</h2>
+  <p><code>this.registerCodeBlock(language, draw)</code> draws fenced code blocks in a language. <code>draw(source)</code> returns the same parts as a panel. Blocks are drawn again when notes change.</p>
+
+  <h2>Highlights</h2>
+  <p><code>this.registerHighlighter(find)</code> marks text in the note. <code>find(text)</code> returns a list of <code>{ from, to }</code>, with <code>style: "underline"</code> for a line instead of a background.</p>
+
+  <h2>Events</h2>
+  <p><code>this.registerEvent(name, run)</code> runs on <code>open</code>, <code>change</code> (after a pause in typing), <code>save</code>, <code>rename</code> and <code>setting</code>. <code>run</code> gets the note, on <code>rename</code> also its old path, and on <code>setting</code> the setting's key. An event can't change the open note.</p>
+
+  <h2>Settings and data</h2>
+  <p><code>this.addSetting({ key, name, description, default })</code> adds a setting on the plugins page: a switch, a number or a text, as its default is. Read it from <code>this.settings[key]</code>. <code>this.saveData(data)</code> keeps anything JSON can hold, up to 5 MB, and <code>this.loadData()</code> returns it.</p>
+
+  <h2>Other notes</h2>
+  <div class="table"><table>
+    <tr><th>Call<th>Does
+    <tr><td><code>this.notes.list()</code><td>All notes, as <code>{ path, name, folder, draft, modified }</code>
+    <tr><td><code>this.notes.read(path)</code><td>A note's text
+    <tr><td><code>this.notes.search(text)</code><td>Every line with this text, as <code>{ path, name, folder, line, text }</code>. Faster than reading all notes.
+    <tr><td><code>this.notes.properties()</code><td>All notes with their front matter in <code>properties</code>
+    <tr><td><code>this.notes.write(path, text)</code><td>Changes a note. Noted keeps the earlier version.
+    <tr><td><code>this.notes.edit(path, text =&gt; …)</code><td>Reads a note and writes what the function returns
+    <tr><td><code>this.notes.create(name, text)</code><td>Creates <code>name</code> or <code>folder/name</code> and returns its path. It never replaces a note.
+  </table></div>
+
+  <h2>Everything else</h2>
+  <div class="table"><table>
+    <tr><th>Call<th>Does
+    <tr><td><code>this.note</code><td>The open note: <code>{ path, name, text }</code>
+    <tr><td><code>this.open(path, line)</code><td>Opens a note, at a line if given
+    <tr><td><code>this.notice(text)</code><td>Shows a message at the bottom
+    <tr><td><code>this.ask(question, run, value)</code><td>Asks for a line of text, then runs <code>run(answer, editor)</code>
+    <tr><td><code>this.refresh()</code><td>Draws the panels and highlights again after an event
+    <tr><td><code>this.fetch(url, { method, headers, body })</code><td>Loads a web page. Returns <code>{ ok, status, text, json() }</code>.
+  </table></div>
+
+  <h2>Publish it</h2>
+  <p>Open a pull request on <a href="https://github.com/DjakeDjone/noted">GitHub</a> that adds your folder to <code>store/plugins</code>. Every plugin is read before it goes into the store. For an update, raise <code>version</code>.</p>
+</main>

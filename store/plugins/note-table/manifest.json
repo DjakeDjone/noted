@@ -1,0 +1,10 @@
+{
+  "id": "note-table",
+  "name": "Note table",
+  "version": "1.0.0",
+  "description": "A table of notes by their front matter, in a notes code block: choose a folder, conditions, columns and an order.",
+  "author": "Noted",
+  "permissions": [
+    "notes:read"
+  ]
+}

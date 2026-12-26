@@ -1,0 +1,49 @@
+/* Noted's own themes: Paper by day, Dusk by night. */
+:root {
+  color-scheme: light dark;
+  --background: light-dark(#f7f6f3, #1b1b22);
+  --surface: light-dark(#ffffff, #22222c);
+  --outline: light-dark(#dcd9d2, #393946);
+  --text: light-dark(#2e2c33, #dcdae5);
+  --heading: light-dark(#141218, #f3f1f8);
+  --muted: light-dark(#66636f, #a19eb1);
+  --accent: light-dark(#6b4fd8, #bba6ff);
+  --code: light-dark(#9c4620, #f0b99a);
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  background: var(--background);
+  color: var(--text);
+  font: 16px/1.6 Inter, system-ui, sans-serif;
+}
+header, main { max-width: 46rem; margin: 0 auto; padding: 0 1.25rem; }
+header { display: flex; align-items: center; gap: 0.6rem; padding-block: 1.5rem; }
+header img { width: 28px; height: 28px; }
+header a { color: var(--heading); font-weight: 600; text-decoration: none; }
+header nav { margin-left: auto; }
+header nav a { color: var(--accent); font-weight: 400; }
+main { padding-bottom: 5rem; }
+h1, h2, h3 { color: var(--heading); line-height: 1.25; text-wrap: balance; }
+h1 { font-size: 2rem; margin: 1.5rem 0 0.5rem; }
+h2 { font-size: 1.25rem; margin: 2.5rem 0 0.5rem; }
+h3 { font-size: 1rem; margin: 1.5rem 0 0.25rem; }
+p { margin: 0.5rem 0; }
+a { color: var(--accent); }
+a:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; border-radius: 4px; }
+.muted { color: var(--muted); }
+.plugins { list-style: none; padding: 0; margin: 2rem 0; border: 1px solid var(--outline); border-radius: 12px; background: var(--surface); }
+.plugins li { padding: 1rem 1.25rem; }
+.plugins li + li { border-top: 1px solid var(--outline); }
+.plugins a { font-weight: 600; text-decoration: none; }
+.plugins a:hover { text-decoration: underline; }
+.plugins p { margin: 0.15rem 0 0; }
+code, pre { font-family: "JetBrains Mono", ui-monospace, monospace; font-size: 0.875em; }
+pre code { font-size: inherit; }
+:not(pre) > code { color: var(--code); }
+pre { overflow-x: auto; padding: 1rem 1.25rem; border: 1px solid var(--outline); border-radius: 12px; background: var(--surface); line-height: 1.5; tab-size: 2; }
+.table { overflow-x: auto; }
+table { border-collapse: collapse; width: 100%; }
+th, td { text-align: left; vertical-align: top; padding: 0.5rem 0.75rem 0.5rem 0; border-bottom: 1px solid var(--outline); }
+th { color: var(--heading); font-weight: 600; }
+summary { cursor: pointer; color: var(--accent); }
