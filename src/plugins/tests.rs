@@ -381,6 +381,10 @@ fn text_tools() {
     let bench = Bench::store("text-tools", &[]);
     assert_eq!(bench.run("Sort lines", "---\nz: 1\n---\nb\nÄ\na\nC|\n"), "---\nz: 1\n---\n|a\nÄ\nb\nC|\n");
     assert_eq!(bench.run("Sort lines", "z\nc|\na\nb\n|a"), "z\n|a\nb\nc|\na");
+    assert_eq!(bench.run("Sort lines", "|item 10\nitem 2|"), "|item 2\nitem 10|");
+    // What's indented stays with the line above it, also after a blank line.
+    assert_eq!(bench.run("Sort lines", "|- b\n  - z\n\n  - y\n- a|"), "|- a\n- b\n  - z\n\n  - y|");
+    assert_eq!(bench.run("Reverse lines", "|- b\n  - z\n\n- a|"), "|- a\n\n- b\n  - z|");
     assert_eq!(bench.run("Remove duplicate lines", "|a\n\nb\na\n\nb"), "|a\n\nb\n|".to_string());
     assert_eq!(bench.run("Number lines", "|- a\n2) b|"), "|1. a\n2. b|");
     assert_eq!(bench.run("Change to Title Case", "|the straße of ü und TOWN|"), "|The Straße of Ü und Town|");
@@ -439,6 +443,47 @@ fn tasks_are_listed_and_ticked_in_their_note() {
 }
 
 #[test]
+fn tasks_in_code_and_templates_are_left_out() {
+    let bench = Bench::store("tasks", &[
+        ("Open", ""),
+        ("Work", "- [ ] a\n```md\n- [ ] code\n```\n- [ ] b\n- ~~~\n  - [ ] code\n  ~~~\n- [ ] ```c```\n```x``` y\n- [ ] d"),
+        ("Templates/Day", "- [ ] Plan"),
+        ("Templates 2/Day", "- [ ] Kept"),
+    ]);
+    assert_eq!(text(bench.draw("tasks", "").unwrap().json()), ["Work", "a", "b", "```c```", "d", "Day", "Kept"]);
+    bench.set("skip", json!("Work, templates 2/"));
+    assert_eq!(text(bench.draw("tasks", "").unwrap().json()), ["Work", "a", "b", "```c```", "d", "Day", "Plan"]);
+}
+
+#[test]
+fn tasks_are_due_on_a_date() {
+    let clock = Bench::js(&[], "this.registerCodeBlock('day', days => {
+        const now = new Date();
+        const date = new Date(Date.UTC(now.getFullYear(), now.getMonth(), now.getDate() + Number(days)));
+        return date.toISOString().slice(0, 10);
+    });", &[]);
+    let day = |days: i64| text(clock.draw("day", &days.to_string()).unwrap().json()).remove(0);
+    let (past, today, soon, last, later) = (day(-1), crate::notes::today(), day(2), day(6), day(7));
+    let work = format!("- [ ] none\n- [ ] later @{later}\n- [ ] soon @{soon}\n- [ ] past @{past}.\n- [x] done @{past}\n- [ ] me@{past} @2026-13-01");
+    let home = format!("- [ ] last @{last}\n- [ ] now @{today}");
+    let bench = Bench::store("tasks", &[("Open", ""), ("Work", &work), ("Home", &home)]);
+    let list = |source: &str| text(bench.draw("tasks", source).unwrap().json());
+    let (past_label, today_label) = (format!("past @{past}. (overdue)"), format!("now @{today} (today)"));
+    let (soon, last, later) = (format!("soon @{soon}"), format!("last @{last}"), format!("later @{later}"));
+    assert_eq!(list("overdue"), ["Work", &past_label]);
+    assert_eq!(list("today"), ["Home", &today_label]);
+    assert_eq!(list("week"), ["Home", &today_label, "Work", &soon, "Home", &last]);
+    assert_eq!(list("overdue\ntoday"), ["Work", &past_label, "Home", &today_label]);
+    assert_eq!(list("done\noverdue"), ["Work", &format!("done @{past}")]);
+    let mail = format!("me@{past} @2026-13-01");
+    assert_eq!(list(""), ["Work", &past_label, "Home", &today_label, "Work", &soon, "Home", &last, "Work", &later, "none", &mail]);
+    // The label isn't the task's text: ticking still finds it.
+    let id = click(bench.draw("tasks", "overdue").unwrap().json(), &past_label).unwrap();
+    assert_eq!(bench.call(json!({ "kind": "click", "view": "1", "click": id }), "", 0..0).error, None);
+    assert_eq!(fs::read_to_string(bench.path("Work")).unwrap(), work.replace("- [ ] past", "- [x] past"));
+}
+
+#[test]
 fn a_task_in_the_open_note_changes_in_the_editor() {
     let bench = Bench::store("tasks", &[("Open", "old")]);
     bench.tell("change", "- [ ] a");
@@ -469,7 +514,7 @@ fn note_table_filters_and_sorts() {
 #[test]
 fn charts() {
     let bench = Bench::store("charts", &[]);
-    for source in ["Mon: 5\nTue: -8.5", "line\ntitle: <T>\na: 1\nb: 1\nc: 0", "pie\na & b: 1", "pie\na: 1\nb: 3", "bar\na: 0", "x: 0.0001", "x: 1000000"] {
+    for source in ["Mon: 5\nTue: -8.5", "line\ntitle: <T>\na: 1\nb: 1\nc: 0", "pie\na & b: 1", "pie\na: 1\nb: 3", "bar\na: 0", "x: 0.0001", "x: 1000000", "x: 5,5"] {
         let drawn = bench.draw("chart", source).unwrap();
         let picture = drawn.json()["children"].as_array().unwrap().last().unwrap();
         assert_eq!(picture["kind"], "svg");
@@ -478,6 +523,11 @@ fn charts() {
         assert!(crate::diagram::rasterize(svg, 2048.).is_some(), "{source}: {svg}");
     }
     assert_eq!(text(bench.draw("chart", "pie\na: -1").unwrap().json()), ["A pie needs numbers above 0"]);
+    assert_eq!(text(bench.draw("chart", "a: 1,250").unwrap().json()), ["“1,250” could be 1250 or 1.250: write it like one of these"]);
+    let pie = bench.draw("chart", "pie\na: 1\nb: 1\nc: 1\nd: 1\ne: 1\nf: 1\ng: 1").unwrap();
+    let svg = pie.json()["children"][1]["source"].as_str().unwrap();
+    let shades: std::collections::HashSet<_> = svg.split("fill-opacity=\"").skip(1).map(|rest| rest.split('"').next()).collect();
+    assert_eq!(shades.len(), 7);
 }
 
 #[test]
@@ -493,6 +543,32 @@ fn templates_become_commands() {
 }
 
 #[test]
+fn a_templates_properties_join_the_notes_own() {
+    let template = "---\nstatus: open\ntags:\n  - a\n# Why\ndue: {{date}}\n---\n# {{title}}\n";
+    let bench = Bench::store("templates", &[("Open", ""), ("Templates/A", template), ("Templates/B", "---\nnext: {{cursor}}\n---\n"), ("Templates/C", "---\nRule\n---\n")]);
+    bench.tell("open", "");
+    let today = crate::notes::today();
+    let insert = |index: usize, text: &str, at: usize| {
+        let outcome = bench.call(json!({ "kind": "command", "index": index }), text, at..at);
+        assert_eq!(outcome.error, None);
+        let edit = outcome.edits.into_iter().next().unwrap();
+        let caret = edit.selection.unwrap().start;
+        format!("{}|{}", &edit.text[..caret], &edit.text[caret..])
+    };
+    let all = format!("---\nstatus: open\ntags:\n  - a\n# Why\ndue: {today}\n---\n");
+    assert_eq!(insert(0, "", 0), format!("{all}# Open\n|"));
+    assert_eq!(insert(0, "Intro\nEnd", 6), format!("{all}Intro\n# Open\n|End"));
+    let own = "---\nTags: [b]\nstatus: done\n---";
+    let joined = format!("---\nTags: [b]\nstatus: done\ndue: {today}\n---\n");
+    assert_eq!(insert(0, own, own.len()), format!("{joined}# Open\n|"));
+    // Nothing goes above the front matter, which would end it.
+    assert_eq!(insert(0, &format!("{own}\nText"), 0), format!("{joined}# Open\n|Text"));
+    assert_eq!(insert(1, "Text", 4), "---\nnext: |\n---\nText");
+    // Only lines, no properties.
+    assert_eq!(insert(2, "Text\n", 5), "Text\n---\nRule\n---\n|");
+}
+
+#[test]
 fn highlighter_finds_words_and_repeats() {
     let bench = Bench::store("highlighter", &[]);
     let found = |outcome: Outcome| {
@@ -504,6 +580,10 @@ fn highlighter_finds_words_and_repeats() {
     bench.set("words", json!(""));
     bench.set("repeats", json!(true));
     assert_eq!(found(bench.tell("change", text)), [("garden".to_string(), Highlight::Underline), ("Garden".to_string(), Highlight::Underline)]);
+    bench.set("repeats", json!(false));
+    bench.set("words", json!("foo, foo bar"));
+    let text = "ä Foo bar `foo` ``a ` foo`` ```foo``` foo\n- ```\n  foo\n  ```\n> ~~~\n> foo\n> ~~~\nFOO ` foo\n```\nfoo";
+    assert_eq!(found(bench.tell("change", text)), ["Foo bar", "foo", "FOO", "foo"].map(|word| (word.to_string(), Highlight::Background)));
 }
 
 #[test]

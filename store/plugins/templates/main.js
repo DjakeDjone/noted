@@ -1,3 +1,10 @@
+const FRONT = /^---[ \t]*\n((?:[^\n]*\n)*?)(?:---|\.\.\.)[ \t]*(?:\n|$)/;
+// A note's properties, each with the lines that belong to it.
+const properties = text => (FRONT.exec(text)?.[1] ?? "").split(/^(?=[^\s#-][^\n:]*:)/m).filter(Boolean);
+const key = property => /^([^\s#-][^\n:]*):/.exec(property)?.[1].trim().toLowerCase();
+// Stands for {{cursor}}, where the caret goes, until the text is put together.
+const CARET = "\0";
+
 export default class extends Plugin {
   onload() {
     this.addSetting({ key: "folder", name: "Templates folder", description: "Its name in the sidebar", default: "Templates" });
@@ -28,12 +35,26 @@ export default class extends Plugin {
       time: `${two(now.getHours())}:${two(now.getMinutes())}`,
       title: editor.name,
       selection: editor.getSelection(),
+      cursor: CARET,
     };
-    const start = editor.selection.from;
-    const text = this.notes.read(template.path).replace(/\{\{\s*(\w+)\s*\}\}/g, (all, name) => values[name.toLowerCase()] ?? all);
-    // {{cursor}} is where the caret goes.
-    const caret = text.search(/\{\{\s*cursor\s*\}\}/i);
-    editor.replaceSelection(text.replace(/\{\{\s*cursor\s*\}\}/gi, ""));
-    if (caret >= 0) editor.selection = { from: start + caret, to: start + caret };
+    // Both notes' properties become one front matter. The note's own win.
+    let body = this.notes.read(template.path).replace(/\{\{\s*(\w+)\s*\}\}/g, (all, name) => values[name.toLowerCase()] ?? all);
+    let { text, selection: { from, to } } = editor;
+    let front = "";
+    const added = properties(body);
+    if (added.some(key)) {
+      const own = FRONT.exec(text)?.[0] ?? "";
+      const known = properties(own).map(key);
+      front = `---\n${[...properties(own), ...added.filter(property => !known.includes(key(property)))].join("")}---\n`;
+      body = body.replace(FRONT, "");
+      text = text.slice(own.length);
+      from = Math.max(from - own.length, 0);
+      to = Math.max(to - own.length, 0);
+    }
+    if (!`${front}${body}`.includes(CARET)) body += CARET;
+    text = front + text.slice(0, from) + body + text.slice(to);
+    const caret = text.indexOf(CARET);
+    editor.text = text.replaceAll(CARET, "");
+    editor.selection = { from: caret, to: caret };
   }
 }

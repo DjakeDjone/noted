@@ -1,7 +1,7 @@
 {
   "id": "highlighter",
   "name": "Highlighter",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Highlights words you choose, such as TODO and FIXME, and words you repeat within a few sentences.",
   "author": "Noted",
   "permissions": []

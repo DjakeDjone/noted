@@ -1,7 +1,7 @@
 {
   "id": "text-tools",
   "name": "Text tools",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Commands for the selected lines, or the whole note: sort, reverse, shuffle, number, remove duplicates or blank lines, and change case.",
   "author": "Noted",
   "permissions": []

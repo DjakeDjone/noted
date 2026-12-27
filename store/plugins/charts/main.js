@@ -2,10 +2,9 @@
 // bar                 bar (the default), line or pie
 // title: Kilometres
 // Mon: 5
-// Tue: 8.5
+// Tue: 8.5              or 8,5
 // ```
 const [WIDTH, HEIGHT, LEFT, BOTTOM] = [640, 260, 48, 28];
-const SHADES = [1, 0.75, 0.55, 0.4, 0.28, 0.18];
 
 const escape = text => String(text).replace(/[&<>"]/g, c => `&#${c.charCodeAt(0)};`);
 const label = (x, y, text, { anchor = "middle", color = ui.colors.muted, size = 12 } = {}) =>
@@ -58,7 +57,8 @@ function pie(points) {
   points.forEach((point, ix) => {
     const part = point.value / total;
     const at = angle => `${cx + r * Math.cos(angle)} ${cy + r * Math.sin(angle)}`;
-    const look = `fill="${ui.colors.accent}" fill-opacity="${SHADES[ix % SHADES.length]}" stroke="${ui.colors.background}" stroke-width="2"`;
+    const shade = 0.18 ** (ix / Math.max(points.length - 1, 5));
+    const look = `fill="${ui.colors.accent}" fill-opacity="${shade.toFixed(3)}" stroke="${ui.colors.background}" stroke-width="2"`;
     // An arc can't end where it starts.
     svg += part > 0.9999
       ? `<circle cx="${cx}" cy="${cy}" r="${r}" ${look}/>`
@@ -86,9 +86,11 @@ export default class extends Plugin {
       if (["bar", "line", "pie"].includes(line)) kind = line;
       else if (line.startsWith("title:")) title = line.slice(6).trim();
       else {
-        const [, name, number] = /^(.*?)\s*:\s*(-?[\d.]+)$/.exec(line) ?? [];
-        if (name === undefined || isNaN(number)) throw new Error(`Can't read “${line}”: write it like “Mon: 5”`);
-        points.push({ name, value: Number(number) });
+        const [, name, number] = /^(.*?)\s*:\s*(-?[\d.,]+)$/.exec(line) ?? [];
+        const value = Number(number?.replace(",", "."));
+        if (name === undefined || isNaN(value)) throw new Error(`Can't read “${line}”: write it like “Mon: 5”`);
+        if (/^-?[1-9]\d{0,2},\d{3}$/.test(number)) throw new Error(`“${number}” could be ${number.replace(",", "")} or ${number.replace(",", ".")}: write it like one of these`);
+        points.push({ name, value });
       }
     }
     if (points.length === 0) return ui.text("Add lines like “Mon: 5”", { muted: true });

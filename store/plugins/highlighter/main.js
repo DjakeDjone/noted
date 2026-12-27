@@ -7,6 +7,8 @@ const COMMON = new Set(`about after again also because been before being between
   immer jede jeden jeder jetzt kann keine mehr mein meine mich nach nicht noch oder ohne sehr sein seine seinem seinen
   sich sind sondern über unter viel vom weil wenn werden wird wurde zwischen`.split(/\s+/));
 const NEAR = 250;
+// Fenced code, up to its end or the note's, and code in a line.
+const CODE = /^[ \t>]*(?:(?:[-*+]|\d+[.)])[ \t]+)*(`{3,}(?![^\n]*`)|~{3,})[\s\S]*?(?:^[ \t>]*\1[`~]*[ \t]*$|(?![\s\S]))|(?<!`)(`+)(?!`).+?(?<!`)\2(?!`)/gm;
 
 export default class extends Plugin {
   onload() {
@@ -15,12 +17,15 @@ export default class extends Plugin {
     this.registerHighlighter(text => this.find(text));
   }
 
-  find(text) {
+  find(note) {
     const found = [];
+    const text = note.replace(CODE, code => " ".repeat(code.length));
     const words = this.settings.words.split(",").map(word => word.trim()).filter(Boolean);
+    // The first that fits is taken, which has to be the longest.
+    words.sort((a, b) => b.length - a.length);
     if (words.length > 0) {
       const any = words.map(word => word.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|");
-      for (const match of text.matchAll(new RegExp(`(?<![\\p{L}\\p{N}])(?:${any})(?![\\p{L}\\p{N}])`, "gu"))) {
+      for (const match of text.matchAll(new RegExp(`(?<![\\p{L}\\p{N}])(?:${any})(?![\\p{L}\\p{N}])`, "giu"))) {
         found.push({ from: match.index, to: match.index + match[0].length });
       }
     }
