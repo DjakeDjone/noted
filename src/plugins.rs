@@ -8,7 +8,7 @@ pub mod page;
 mod tests;
 pub mod view;
 
-use crate::fonts;
+use crate::{fonts, notes};
 use engine::{Message, Open, Outcome, Registered, Shared};
 use futures::channel::{mpsc, oneshot};
 use gpui::{Action, App, Global, SharedString};
@@ -248,16 +248,14 @@ impl Plugins {
         } else {
             self.approved.remove(id);
         }
-        fs::create_dir_all(&self.folder)?;
-        engine::replace(&self.folder.join("approved.json"), json!(self.approved).to_string().as_bytes())
+        notes::replace(&self.folder.join("approved.json"), json!(self.approved).to_string().as_bytes())
     }
 
     /// Puts a plugin from the store in its folder, over an older version of it, and turns it on.
     pub fn install(&mut self, manifest: Manifest, source: &str, cx: &mut App) -> io::Result<()> {
         let folder = self.folder.join(&manifest.id);
-        fs::create_dir_all(&folder)?;
-        engine::replace(&folder.join("main.js"), source.as_bytes())?;
-        engine::replace(&folder.join("manifest.json"), format!("{:#}\n", manifest.json()).as_bytes())?;
+        notes::replace(&folder.join("main.js"), source.as_bytes())?;
+        notes::replace(&folder.join("manifest.json"), format!("{:#}\n", manifest.json()).as_bytes())?;
         let id = manifest.id.clone();
         match self.get_mut(&id) {
             Some(plugin) => plugin.manifest = manifest,

@@ -432,7 +432,7 @@ impl Host {
                 if data.len() > DATA_LIMIT {
                     return Err("can't keep more than 5 MB of data".into());
                 }
-                replace(&self.folder.join("data.json"), data.as_bytes()).map_err(|error| format!("can't save its data: {error}"))?;
+                notes::replace(&self.folder.join("data.json"), data.as_bytes()).map_err(|error| format!("can't save its data: {error}"))?;
                 Ok(Value::Null)
             }
             "list" => {
@@ -621,13 +621,6 @@ fn bytes(text: &str, from: u64, to: u64) -> Range<usize> {
     };
     let start = offset(from.min(to));
     start..offset(from.max(to))
-}
-
-/// Swaps in a finished copy, so that a crash can't leave half a file.
-pub fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let part = path.with_extension("part");
-    fs::write(&part, bytes)?;
-    fs::rename(part, path)
 }
 
 /// Runs the system's curl for a web page, and returns the status and what came back.

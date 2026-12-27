@@ -40,7 +40,31 @@ fn folder() -> PathBuf {
 }
 
 pub fn downloaded() -> bool {
-    FILES.iter().all(|(file, _)| folder().join(file).exists())
+    FILES.iter().all(|(file, _)| path(file).exists())
+}
+
+fn path(file: &str) -> PathBuf {
+    folder().join(local(REVISION, file))
+}
+
+/// Gives the files of versions up to 0.2.0 their new names.
+pub fn adopt() {
+    FILES.iter().for_each(|(file, bytes)| adopt_file(&folder(), REVISION, file, *bytes));
+}
+
+/// What a model file is called on this computer. With the revision in it, a new model never passes for an old one,
+/// nor continues its download.
+pub fn local(revision: &str, file: &str) -> String {
+    format!("{}-{file}", &revision[..8])
+}
+
+/// Renames a file that was downloaded before names had the revision.
+// shortcut: takes it for this revision's, so remove this when `REVISION` changes.
+pub fn adopt_file(folder: &Path, revision: &str, file: &str, bytes: u64) {
+    let (old, new) = (folder.join(file), folder.join(local(revision, file)));
+    if !new.exists() && fs::metadata(&old).is_ok_and(|metadata| metadata.len() == bytes) {
+        fs::rename(old, new).ok();
+    }
 }
 
 pub type Download = Shared<Task<Result<(), String>>>;
@@ -65,44 +89,59 @@ pub fn download(cx: &mut App) -> Download {
 /// How far the running download is, from 0 to 1.
 pub fn progress(cx: &App) -> Option<f32> {
     cx.try_global::<Downloading>().filter(|Downloading(task)| task.peek().is_none())?;
-    let folder = folder();
     let size = |path: PathBuf| fs::metadata(path).map_or(0, |metadata| metadata.len());
-    let done: u64 = FILES.iter().map(|(file, bytes)| size(folder.join(file)).max(size(folder.join(format!("{file}.part")))).min(*bytes)).sum();
+    let done: u64 = FILES.iter().map(|(file, bytes)| size(path(file)).max(size(path(&format!("{file}.part")))).min(*bytes)).sum();
     let total: u64 = FILES.iter().map(|(_, bytes)| bytes).sum();
     Some(done as f32 / total as f32)
 }
 
 fn download_model() -> io::Result<()> {
-    let folder = folder();
-    // The earlier models' files: Mirage's, and BLIP-large's 270 MB among them.
-    for old in ["mirage.cact", "blip-image-captioning-large-q4k.gguf", "tokenizer.json", "model.safetensors", "vocab.txt"] {
-        fs::remove_file(folder.join(old)).ok();
-    }
-    for (file, _) in FILES {
-        if !folder.join(file).exists() {
-            let url = format!("https://huggingface.co/LiquidAI/LFM2.5-VL-1.6B-GGUF/resolve/{REVISION}/{file}");
-            fetch(&folder, file, &url)?;
-        }
+    for (file, bytes) in FILES {
+        let url = format!("https://huggingface.co/LiquidAI/LFM2.5-VL-1.6B-GGUF/resolve/{REVISION}/{file}");
+        fetch(&folder(), REVISION, file, bytes, &url)?;
     }
     Ok(())
 }
 
-/// Downloads `url` to `folder/file`, resuming a partial download.
+/// Downloads `url`, a file of `bytes`, to `folder` unless it's there, resuming a partial download. Then deletes the
+/// file's other revisions.
 // shortcut: downloads with the system's curl, not an HTTP library; add one if curl is missing somewhere.
-pub fn fetch(folder: &Path, file: &str, url: &str) -> io::Result<()> {
+pub fn fetch(folder: &Path, revision: &str, file: &str, bytes: u64, url: &str) -> io::Result<()> {
     fs::create_dir_all(folder)?;
-    let part = folder.join(format!("{file}.part"));
-    let output = Command::new("curl")
-        .args(["--fail", "--silent", "--show-error", "--location", "--continue-at", "-", "--output"])
-        .arg(&part)
-        .arg(url)
-        .output()
-        .map_err(|error| io::Error::other(format!("can't run curl: {error}")))?;
-    if !output.status.success() {
-        return Err(io::Error::other(String::from_utf8_lossy(&output.stderr).trim().to_string()));
+    let name = local(revision, file);
+    let part = folder.join(format!("{name}.part"));
+    // Another Noted that downloads it too would write into the same file: wait, then see whether it's done.
+    let lock = fs::OpenOptions::new().create(true).append(true).open(&part)?;
+    lock.lock()?;
+    if folder.join(&name).exists() {
+        fs::remove_file(part).ok();
+        return Ok(());
+    }
+    let size = || fs::metadata(&part).map_or(0, |metadata| metadata.len());
+    if size() < bytes {
+        let output = Command::new("curl")
+            .args(["--fail", "--silent", "--show-error", "--location", "--continue-at", "-", "--output"])
+            .arg(&part)
+            .arg(url)
+            .output()
+            .map_err(|error| io::Error::other(format!("can't run curl: {error}")))?;
+        if !output.status.success() {
+            return Err(io::Error::other(String::from_utf8_lossy(&output.stderr).trim().to_string()));
+        }
+    }
+    if size() != bytes {
+        fs::remove_file(part).ok();
+        return Err(io::Error::other("it came out damaged, try again"));
     }
     // Only a complete file gets its real name.
-    fs::rename(part, folder.join(file))
+    fs::rename(part, folder.join(&name))?;
+    for old in fs::read_dir(folder)?.flatten() {
+        let old_name = old.file_name().to_string_lossy().into_owned();
+        if old_name != name && old_name.trim_end_matches(".part").ends_with(file) {
+            fs::remove_file(old.path()).ok();
+        }
+    }
+    Ok(())
 }
 
 /// Describes an encoded image (PNG, JPEG, …) in one line. One image at a time; the model stays loaded (about
@@ -114,10 +153,10 @@ pub fn describe(image: &[u8]) -> io::Result<String> {
     let mut loaded = LOADED.lock().unwrap_or_else(PoisonError::into_inner);
     if loaded.is_none() {
         let threads = threads();
-        let model = LlamaModel::load_from_file(backend, folder().join(FILES[0].0), &LlamaModelParams::default())
+        let model = LlamaModel::load_from_file(backend, path(FILES[0].0), &LlamaModelParams::default())
             .map_err(io::Error::other)?;
         let params = MtmdContextParams { n_threads: threads, print_timings: false, ..MtmdContextParams::default() };
-        let encoder = folder().join(FILES[1].0);
+        let encoder = path(FILES[1].0);
         let encoder = MtmdContext::init_from_file(&encoder.to_string_lossy(), &model, &params).map_err(io::Error::other)?;
         *loaded = Some((model, encoder));
     }
@@ -195,6 +234,39 @@ mod tests {
             let start = std::time::Instant::now();
             println!("{path}: {} ({:?})", describe(&fs::read(&path).unwrap()).unwrap(), start.elapsed());
         }
+    }
+
+    #[test]
+    fn a_new_revision_replaces_the_old_file() {
+        let folder = std::env::temp_dir().join(format!("noted-test-{}-fetch", std::process::id()));
+        fs::create_dir_all(&folder).unwrap();
+        let (source, one, two) = (folder.join("source"), "11111111aa", "22222222bb");
+        let names = || {
+            let mut names: Vec<_> = fs::read_dir(&folder).unwrap().map(|file| file.unwrap().file_name().into_string().unwrap()).collect();
+            names.sort();
+            names
+        };
+        fs::write(&source, "new model").unwrap();
+        fs::write(folder.join("other.gguf"), "").unwrap();
+        // A file from before names had the revision, and only a complete one.
+        fs::write(folder.join("m.gguf"), "old").unwrap();
+        adopt_file(&folder, one, "m.gguf", 4);
+        assert_eq!(names(), ["m.gguf", "other.gguf", "source"]);
+        adopt_file(&folder, one, "m.gguf", 3);
+        assert_eq!(names(), ["11111111-m.gguf", "other.gguf", "source"]);
+        // The rest of a download goes on where it stopped.
+        fs::write(folder.join("22222222-m.gguf.part"), "new").unwrap();
+        let url = format!("file://{}", source.display());
+        assert!(fetch(&folder, two, "m.gguf", 5, &url).is_err());
+        assert_eq!(names(), ["11111111-m.gguf", "other.gguf", "source"]);
+        fs::write(folder.join("22222222-m.gguf.part"), "new").unwrap();
+        fetch(&folder, two, "m.gguf", 9, &url).unwrap();
+        assert_eq!(names(), ["22222222-m.gguf", "other.gguf", "source"]);
+        assert_eq!(fs::read_to_string(folder.join("22222222-m.gguf")).unwrap(), "new model");
+        // It's there already, so nothing is asked for.
+        fetch(&folder, two, "m.gguf", 9, "file:///nonexistent").unwrap();
+        assert_eq!(names(), ["22222222-m.gguf", "other.gguf", "source"]);
+        fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]

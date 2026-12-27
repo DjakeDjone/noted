@@ -34,7 +34,7 @@ use plugins::{Plugins, RunPlugin, Said, engine::{Message, Open}, page::{Page, Pa
 use settings::{Settings, SettingsEvent};
 use serde_json::{Value, json};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     env,
     path::{Component, Path, PathBuf},
     rc::Rc,
@@ -197,6 +197,12 @@ impl Workspace {
         cx.subscribe_in(&editor, window, Self::on_editor_event).detach();
         cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() {
+                let appearance = theme::appearance();
+                theme::load();
+                if theme::appearance() != appearance {
+                    window.set_background_appearance(theme::appearance());
+                }
+                window.refresh();
                 this.refresh(cx);
             } else {
                 this.save(cx);
@@ -452,10 +458,9 @@ impl Workspace {
                 self.find = None;
                 self.backlinks.clear();
                 self.enter_folder();
-                let directory = self.directory();
-                self.editor.update(cx, |editor, cx| {
-                    editor.open(text.unwrap_or_default(), self.note.path.clone(), directory, cx)
-                });
+                let text = text.unwrap_or_default();
+                self.gather_images(&text);
+                self.editor.update(cx, |editor, cx| editor.open(text, self.note.path.clone(), self.note.folder(), cx));
                 self.error = None;
                 notes::opened(&mut self.recent, &self.note.path, &self.drafts);
                 self.update_title(window, cx);
@@ -471,15 +476,32 @@ impl Workspace {
         self.note.folder() == self.drafts
     }
 
+    /// Copies a draft's images beside it. Versions up to 0.2.0 put them in the sidebar folder used last.
+    fn gather_images(&self, text: &str) {
+        if !self.is_draft() {
+            return;
+        }
+        for name in notes::images(text).into_iter().filter(|name| !self.drafts.join(name).exists()) {
+            let bytes = self.folders.iter().chain([&self.folder]).find_map(|folder| std::fs::read(folder.join(&name)).ok());
+            if let Some(bytes) = bytes {
+                // Without it the image is only missing here, as it was.
+                notes::add_file(&self.drafts, &name, &bytes).ok();
+            }
+        }
+    }
+
+    /// The innermost sidebar folder that holds `path`, should one be inside another.
+    fn holding(&self, path: &Path) -> Option<PathBuf> {
+        self.folders.iter().filter(|folder| path.starts_with(folder)).max_by_key(|folder| folder.as_os_str().len()).cloned()
+    }
+
     /// Makes the sidebar folder that holds the note the one new notes go to. A note from
     /// elsewhere adds its own folder to the sidebar.
     fn enter_folder(&mut self) {
         if self.is_draft() {
             return;
         }
-        // The innermost, should one sidebar folder be inside another.
-        let holding = self.folders.iter().filter(|folder| self.note.path.starts_with(folder)).max_by_key(|folder| folder.as_os_str().len());
-        self.folder = match holding.cloned() {
+        self.folder = match self.holding(&self.note.path) {
             Some(folder) => folder,
             None => {
                 let folder = self.note.folder();
@@ -532,7 +554,7 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Where the note's links and images start from. Drafts have the folder shown.
+    /// Where notes and pages made from this one go. Drafts have the folder shown.
     fn directory(&self) -> PathBuf {
         if self.is_draft() { self.folder.clone() } else { self.note.folder() }
     }
@@ -603,8 +625,14 @@ impl Workspace {
         }
     }
 
-    /// Picks up changes other programs made while the window was in the background.
+    /// Picks up changes other programs made while the window was in the background. Another Noted may have
+    /// changed the sidebar, which saving ours would undo.
     fn refresh(&mut self, cx: &mut Context<Self>) {
+        (self.folders, self.pinned) = (notes::folders(&self.drafts), notes::pinned(&self.drafts));
+        (self.recent, self.sort) = (notes::recent(&self.drafts), notes::sort(&self.drafts));
+        if !self.folders.contains(&self.folder) {
+            self.folder = first_or_home(&self.folders);
+        }
         self.list_notes(cx);
         self.check_disk(cx);
         cx.notify();
@@ -737,7 +765,7 @@ impl Workspace {
                 let web = ["https://", "http://", "mailto:"];
                 if !wiki && web.iter().any(|scheme| target.starts_with(scheme)) {
                     cx.open_url(target);
-                } else if let Some(path) = notes::target(&self.entries, &self.directory(), target, *wiki) {
+                } else if let Some(path) = self.linked(target, *wiki) {
                     self.open(path, window, cx);
                 } else {
                     self.fail(format!("Can't open “{target}”"));
@@ -752,6 +780,22 @@ impl Workspace {
                 self.call_plugin(plugin, json!({ "kind": "click", "view": view, "click": click }), cx);
             }
         }
+    }
+
+    /// Where a link in the note leads. In a draft it may also be written as from the folder shown, where a wiki
+    /// link's new note goes too.
+    fn linked(&self, target: &str, wiki: bool) -> Option<PathBuf> {
+        let beside = if wiki { None } else { notes::target(&self.entries, &self.note.folder(), target, wiki) };
+        beside.or_else(|| notes::target(&self.entries, &self.directory(), target, wiki))
+    }
+
+    /// Whether a note or folder may get this name. Says so if not.
+    fn may_name(&mut self, name: &str) -> bool {
+        let may = notes::linkable(name);
+        if !may {
+            self.fail(format!("Links can't lead to “{name}”: use a name without #, |, [ and ]"));
+        }
+        may
     }
 
     fn new_note(&mut self, _: &NewNote, window: &mut Window, cx: &mut Context<Self>) {
@@ -807,8 +851,15 @@ impl Workspace {
     /// Writes the note to a new place and continues there. A draft moves, a saved note is copied.
     fn save_to(&mut self, picked: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         self.finish_write(cx);
-        let text = self.editor.read(cx).text().to_string();
         let mut note = Note::new(notes::with_extension(picked.clone()));
+        if !self.may_name(&note.name()) {
+            return;
+        }
+        let from = self.note.path.clone();
+        let text = match self.text_at(&from, self.editor.read(cx).text(), &note.path) {
+            Ok(text) => text,
+            Err(error) => return self.fail(format!("Can't save the note's images: {error}")),
+        };
         // The dialog asked about replacing the file that was picked. If adding the extension led
         // to another one, leave it unread: writing then treats it as a conflict and keeps a copy.
         let known = if note.path == picked { note.read().map(|_| ()) } else { Ok(()) };
@@ -816,7 +867,6 @@ impl Workspace {
             Ok(conflict) => conflict,
             Err(error) => return self.fail(format!("Can't save: {error}")),
         };
-        let from = self.note.path.clone();
         let moved = note.path != from;
         let discarded = if self.is_draft() && moved { self.note.discard() } else { Ok(()) };
         self.note = note;
@@ -828,15 +878,38 @@ impl Workspace {
             self.fail(format!("Saved, but the draft is still there: {error}"));
         }
         self.enter_folder();
-        let directory = self.directory();
-        self.editor.update(cx, |editor, _| {
-            editor.set_directory(directory);
+        self.editor.update(cx, |editor, cx| {
+            editor.set_directory(self.note.folder());
             editor.set_path(self.note.path.clone());
+            if text != editor.text() {
+                editor.reload(text, cx);
+            }
         });
         notes::opened(&mut self.recent, &self.note.path, &self.drafts);
         self.update_title(window, cx);
         self.tell("rename", Some(from), cx);
         self.list_notes(cx);
+    }
+
+    /// `text`, of the note at `from`, as it has to be at `to`, so that its links and images still work there. A
+    /// draft's images are copied along.
+    // shortcut: the draft's own copies stay in the drafts folder, as another draft may show them too; delete the
+    // ones no draft shows if they ever add up.
+    fn text_at(&self, from: &Path, text: &str, to: &Path) -> std::io::Result<String> {
+        let folder = to.parent().unwrap_or(Path::new(""));
+        let draft = from.parent() == Some(&self.drafts);
+        let mut places = HashMap::from([(from.to_path_buf(), to.to_path_buf())]);
+        if draft {
+            for image in notes::images(text).into_iter().map(|name| self.drafts.join(name)).filter(|image| image.is_file()) {
+                let name = image.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                let copy = notes::add_file(folder, &name, &std::fs::read(&image)?)?;
+                places.insert(image, copy);
+            }
+        }
+        let moved = |path: &Path| places.get(path).map_or_else(|| path.to_path_buf(), PathBuf::clone);
+        let root = self.holding(to).unwrap_or_else(|| folder.to_path_buf());
+        let also = draft.then_some(self.folder.as_path());
+        Ok(notes::relink(text, from, &self.entries, &moved, &root, also).unwrap_or_else(|| text.to_string()))
     }
 
     /// Asks for a new name; a draft has none yet, so it's saved somewhere instead.
@@ -881,6 +954,10 @@ impl Workspace {
             self.fail("Use a name, or folder/name".into());
             return cx.notify();
         }
+        // Only the name itself: the folders before it may be there already.
+        if !matches!(self.question, Question::SortProperty) && !self.may_name(answer.rsplit('/').next().unwrap_or(answer)) {
+            return cx.notify();
+        }
         match std::mem::replace(&mut self.question, Question::RenameNote) {
             Question::RenameNote => self.move_to(notes::with_extension(self.folder.join(answer)), window, cx),
             Question::RenameFolder(from) if !answer.contains('/') => self.rename_folder(from, answer, window, cx),
@@ -919,7 +996,7 @@ impl Workspace {
             Ok(rest) => to.join(rest),
             Err(_) => path.clone(),
         };
-        let root = self.folders.iter().filter(|folder| from.starts_with(folder)).max_by_key(|folder| folder.as_os_str().len()).cloned();
+        let root = self.holding(&from);
         let relinked = self.relinked(|path| moved(&path.to_path_buf()), &moved(&root.unwrap_or_default()));
         if let Err(error) = notes::rename(&from, &to) {
             self.fail(format!("Can't rename: {error}"));
@@ -950,9 +1027,8 @@ impl Workspace {
         }
         let mut note = Note::new(self.note.path.clone());
         let text = note.read();
-        let directory = self.directory();
         self.editor.update(cx, |editor, cx| {
-            editor.set_directory(directory);
+            editor.set_directory(self.note.folder());
             editor.set_path(self.note.path.clone());
             if let Ok(Some(text)) = text {
                 self.note = note;
@@ -974,7 +1050,7 @@ impl Workspace {
         self.entries.iter().filter_map(|entry| {
             let mut note = Note::new(entry.path.clone());
             let text = note.read().ok()??;
-            let text = notes::relink(&text, &entry.path, &self.entries, &moved, root)?;
+            let text = notes::relink(&text, &entry.path, &self.entries, &moved, root, None)?;
             Some((note, text))
         }).collect()
     }
@@ -1216,7 +1292,7 @@ impl Workspace {
         self.when_picked(answer, window, cx, move |this, path, window, cx| {
             if this.note.path != from {
                 this.fail("Not moved: another note was opened in the meantime".into());
-            } else {
+            } else if this.may_name(&notes::name(&notes::with_extension(path.clone()))) {
                 this.move_to(notes::with_extension(path), window, cx);
             }
         });
@@ -1228,9 +1304,7 @@ impl Workspace {
         if to == from || !self.save(cx) {
             return;
         }
-        let parent = |path: &Path| path.parent().map(Path::to_path_buf).unwrap_or_default();
-        let root = self.folders.iter().filter(|folder| to.starts_with(folder)).max_by_key(|folder| folder.as_os_str().len()).cloned();
-        let root = root.unwrap_or_else(|| parent(&to));
+        let root = self.holding(&to).unwrap_or_else(|| to.parent().map(Path::to_path_buf).unwrap_or_default());
         let relinked = self.relinked(|path| if path == from { to.clone() } else { path.to_path_buf() }, &root);
         if let Err(error) = notes::rename(&from, &to) {
             self.fail(format!("Can't rename: {error}"));
@@ -1255,9 +1329,8 @@ impl Workspace {
         let text = note.read();
         self.note = note;
         self.enter_folder();
-        let directory = self.directory();
         self.editor.update(cx, |editor, cx| {
-            editor.set_directory(directory);
+            editor.set_directory(self.note.folder());
             editor.set_path(self.note.path.clone());
             if let Ok(Some(text)) = text
                 && text != editor.text()
@@ -1337,10 +1410,13 @@ impl Workspace {
         let name = notes::file_name(&title);
         let suggestion = format!("{}.html", name.trim_end_matches(".md"));
         let answer = cx.prompt_for_new_path(&self.directory(), Some(&suggestion));
-        let page = export::html(&title, self.editor.read(cx).text());
-        self.when_picked(answer, window, cx, move |this, path, _, cx| match std::fs::write(&path, page) {
-            Ok(()) => cx.open_with_system(&path),
-            Err(error) => this.fail(format!("Can't export: {error}")),
+        let (from, text) = (self.note.path.clone(), self.editor.read(cx).text().to_string());
+        self.when_picked(answer, window, cx, move |this, path: PathBuf, _, cx| {
+            let written = this.text_at(&from, &text, &path).and_then(|text| std::fs::write(&path, export::html(&title, &text)));
+            match written {
+                Ok(()) => cx.open_with_system(&path),
+                Err(error) => this.fail(format!("Can't export: {error}")),
+            }
         });
     }
 
@@ -1352,7 +1428,7 @@ impl Workspace {
         let answer = cx.prompt_for_new_path(&self.directory(), Some(&suggestion));
         let page = export::html(&title, self.editor.read(cx).text());
         // Images sit beside the note, drafts included.
-        let folder = self.note.path.parent().map(Path::to_path_buf).unwrap_or_default();
+        let folder = self.note.folder();
         self.when_picked(answer, window, cx, move |_, path: PathBuf, _, cx| {
             let printed = cx.background_spawn(async move { export::pdf(page, &folder, &path).await.map(|()| path) });
             cx.spawn(async move |this, cx| {
@@ -2005,8 +2081,15 @@ fn main() {
     fonts::application().with_assets(icons::Icons).run(move |cx| {
         fonts::install(cx);
         theme::load();
-        if theme::autocomplete() && complete::downloaded() {
-            complete::warm();
+        complete::adopt();
+        caption::adopt();
+        if theme::autocomplete() {
+            if complete::downloaded() {
+                complete::warm();
+            } else {
+                // A new version of Noted may bring a new model.
+                drop(complete::download(cx));
+            }
         }
         commands::bind_keys(cx);
         #[cfg(target_os = "linux")]
@@ -2038,7 +2121,7 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{Plugins, TELL_DELAY, Workspace, commands};
+    use super::{Plugins, TELL_DELAY, Workspace, commands, notes};
     use gpui::{BorrowAppContext, TestAppContext};
     use std::{
         fs,
@@ -2628,5 +2711,99 @@ mod tests {
         assert!(with.0 < without.0 * 2 + Duration::from_millis(20), "{with:?} against {without:?}");
         assert!(with.1 < Duration::from_secs(1));
         fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[gpui::test]
+    fn a_draft_takes_its_images_and_links_along(cx: &mut TestAppContext) {
+        let root = temp("draft-images");
+        let (folder, drafts) = (root.join("notes"), root.join("data/drafts"));
+        fs::create_dir_all(folder.join("Work")).unwrap();
+        fs::create_dir_all(&drafts).unwrap();
+        fs::write(folder.join("Plan.md"), "x").unwrap();
+        // An image from when they went to the sidebar folder, and one whose name is taken where the draft goes.
+        fs::write(folder.join("old.png"), "old").unwrap();
+        fs::write(drafts.join("a.png"), "mine").unwrap();
+        fs::write(folder.join("Work/a.png"), "other").unwrap();
+        fs::write(drafts.join("1.md"), "Trip [p](Plan.md) ![](a.png) ![](old.png)").unwrap();
+        let (workspace, cx) = cx.add_window_view(|window, cx| {
+            Workspace::new(Some(folder.clone()), Some(drafts.join("1.md")), drafts.clone(), window, cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(fs::read_to_string(drafts.join("old.png")).unwrap(), "old");
+        workspace.read_with(cx, |this, _| assert_eq!(this.linked("Plan.md", false), Some(folder.join("Plan.md"))));
+        workspace.update_in(cx, |this, window, cx| this.save_to(folder.join("Work/Trip.md"), window, cx));
+        cx.run_until_parked();
+        let saved = "Trip [p](../Plan.md) ![](a%202.png) ![](old.png)";
+        assert_eq!(fs::read_to_string(folder.join("Work/Trip.md")).unwrap(), saved);
+        assert_eq!(fs::read_to_string(folder.join("Work/a 2.png")).unwrap(), "mine");
+        assert_eq!(fs::read_to_string(folder.join("Work/a.png")).unwrap(), "other");
+        assert_eq!(fs::read_to_string(folder.join("Work/old.png")).unwrap(), "old");
+        assert!(!drafts.join("1.md").exists());
+        // A copy of a saved note keeps its links too.
+        workspace.update_in(cx, |this, window, cx| {
+            assert_eq!(this.editor.read(cx).text(), saved);
+            this.save_to(folder.join("Copy.md"), window, cx);
+        });
+        assert_eq!(fs::read_to_string(folder.join("Copy.md")).unwrap(), "Trip [p](Plan.md) ![](Work/a%202.png) ![](Work/old.png)");
+        assert!(folder.join("Work/Trip.md").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui::test]
+    fn names_that_links_cannot_have_are_refused(cx: &mut TestAppContext) {
+        let root = temp("names");
+        let folder = root.join("notes");
+        fs::create_dir_all(folder.join("C#")).unwrap();
+        fs::write(folder.join("Sharp.md"), "x").unwrap();
+        fs::write(folder.join("Me.md"), "[[Sharp]]").unwrap();
+        let (workspace, cx) = cx.add_window_view(|window, cx| {
+            Workspace::new(Some(folder.clone()), Some(folder.join("Sharp.md")), root.join("data/drafts"), window, cx)
+        });
+        cx.run_until_parked();
+        workspace.update_in(cx, |this, window, cx| {
+            this.answered("C# notes", window, cx);
+            assert!(this.error.take().is_some());
+            this.save_to(folder.join("a|b.md"), window, cx);
+            assert!(this.error.take().is_some());
+        });
+        assert!(folder.join("Sharp.md").exists() && !folder.join("a|b.md").exists());
+        // A folder that has such a name already can still be used.
+        workspace.update_in(cx, |this, window, cx| this.answered("C#/Flat", window, cx));
+        cx.run_until_parked();
+        assert!(folder.join("C#/Flat.md").exists());
+        assert_eq!(fs::read_to_string(folder.join("Me.md")).unwrap(), "[[Flat]]");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui::test]
+    fn two_windows_keep_each_others_folders_and_pins(cx: &mut TestAppContext) {
+        let root = temp("two");
+        let drafts = root.join("data/drafts");
+        for name in ["A", "B", "C"] {
+            fs::create_dir_all(root.join(name)).unwrap();
+            fs::write(root.join(name).join("n.md"), "x").unwrap();
+        }
+        let (one, _) = cx.add_window_view(|window, cx| Workspace::new(Some(root.join("A")), None, drafts.clone(), window, cx));
+        let (two, cx) = cx.add_window_view(|window, cx| Workspace::new(None, None, drafts.clone(), window, cx));
+        cx.run_until_parked();
+        two.update(cx, |this, cx| {
+            this.show_folder(root.join("B"));
+            this.pin(root.join("B/n.md"), cx);
+        });
+        // Going to the other window.
+        one.update(cx, |this, cx| {
+            this.refresh(cx);
+            this.show_folder(root.join("C"));
+            this.pin(root.join("A/n.md"), cx);
+        });
+        assert_eq!(notes::folders(&drafts), ["A", "B", "C"].map(|name| root.join(name)));
+        assert_eq!(notes::pinned(&drafts).len(), 2);
+        // New notes don't go to a folder the other window took out.
+        one.update(cx, |this, cx| this.hide_folder(&root.join("A"), cx));
+        two.update(cx, |this, cx| {
+            this.refresh(cx);
+            assert_eq!(this.folder, root.join("B"));
+        });
+        fs::remove_dir_all(root).unwrap();
     }
 }

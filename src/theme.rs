@@ -225,8 +225,11 @@ fn path() -> PathBuf {
     crate::notes::drafts_folder().with_file_name("settings")
 }
 
-/// Missing or unreadable settings leave the defaults.
+/// Missing or unreadable settings leave the defaults. Tests leave the real file alone.
 pub fn load() {
+    if cfg!(test) {
+        return;
+    }
     let (theme, translucent, captions, autocomplete, zoom, threshold, learn) = parse(&fs::read_to_string(path()).unwrap_or_default());
     set(theme, translucent, captions);
     set_autocomplete(autocomplete);
@@ -236,10 +239,8 @@ pub fn load() {
 }
 
 pub fn save() -> io::Result<()> {
-    let path = path();
-    fs::create_dir_all(path.parent().unwrap_or(&path))?;
     let settings = (current_index(), translucent(), captions(), autocomplete(), ZOOM.load(Relaxed) as i32, THRESHOLD.load(Relaxed), learn());
-    fs::write(path, format(settings))
+    crate::notes::replace(&path(), format(settings).as_bytes())
 }
 
 fn format((theme, translucent, captions, autocomplete, zoom, threshold, learn): Settings) -> String {

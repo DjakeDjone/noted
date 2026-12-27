@@ -23,7 +23,6 @@ use gpui::{prelude::*, *};
 use std::{
     collections::HashMap,
     fs,
-    io::Write,
     ops::Range,
     path::PathBuf,
     rc::Rc,
@@ -1926,18 +1925,11 @@ impl Editor {
         self.remove(self.selection(), cx);
     }
 
-    /// Saves an image next to the note and links it at the caret. An identical file of that name is reused.
+    /// Saves an image next to the note and links it at the caret.
     fn add_image(&mut self, name: &str, bytes: &[u8], cx: &mut Context<Self>) {
-        let path = self.directory.join(name);
-        let saved = if fs::read(&path).is_ok_and(|existing| existing == bytes) {
-            Ok(())
-        } else {
-            // `create_new`: never overwrite a different file that has the same name.
-            fs::File::create_new(&path).and_then(|mut file| file.write_all(bytes))
-        };
-        match saved {
-            Ok(()) => {
-                let link = name.replace(' ', "%20");
+        match notes::add_file(&self.directory, name, bytes) {
+            Ok(path) => {
+                let link = notes::relative_link(&self.directory, &path);
                 let at = self.selection().start;
                 self.replace_selection(&format!("![]({link})"), cx);
                 if theme::captions() {
@@ -3137,7 +3129,7 @@ impl Editor {
             .iter()
             .enumerate()
             .filter(|(_, image)| !image.target.contains("://"))
-            .map(|(n, image)| (n, image, self.directory.join(image.target.replace("%20", " "))))
+            .map(|(n, image)| (n, image, self.directory.join(notes::decode(&image.target))))
             .filter(|(_, _, path)| path.is_file())
             .map(|(n, image, path)| {
                 // gpui keeps an image's full height when its width is limited, so size it here.
@@ -3969,8 +3961,8 @@ mod tests {
             editor.select(0, editor.text.len(), cx);
             editor.add_image("a b.png", b"one", cx); // new
             editor.add_image("a b.png", b"one", cx); // the same file again: reused
-            editor.add_image("a b.png", b"two", cx); // a different file: kept, not linked
-            assert_eq!(editor.text, "![](a%20b.png)![](a%20b.png)");
+            editor.add_image("a b.png", b"two", cx); // a different file: gets a name of its own
+            assert_eq!(editor.text, "![](a%20b.png)![](a%20b.png)![](a%20b%202.png)");
         });
         assert_eq!(std::fs::read(folder.join("a b.png")).unwrap(), b"one");
         std::fs::remove_dir_all(folder).unwrap();

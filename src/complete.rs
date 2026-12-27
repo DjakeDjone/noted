@@ -1,6 +1,7 @@
 //! Suggests how the line goes on, as grey text after the caret (autocomplete/PLAN.md): a 230M-parameter model
 //! fine-tuned on notes, 144 MB, run on this computer by llama.cpp on one background thread.
 
+use crate::caption;
 use futures::{
     FutureExt,
     channel::oneshot,
@@ -41,8 +42,17 @@ fn folder() -> PathBuf {
     crate::notes::drafts_folder().with_file_name("autocomplete")
 }
 
+fn path() -> PathBuf {
+    folder().join(caption::local(REVISION, FILE))
+}
+
 pub fn downloaded() -> bool {
-    folder().join(FILE).exists()
+    path().exists()
+}
+
+/// Gives the file of versions up to 0.2.0 its new name.
+pub fn adopt() {
+    caption::adopt_file(&folder(), REVISION, FILE, BYTES);
 }
 
 pub type Download = Shared<Task<Result<(), String>>>;
@@ -62,7 +72,7 @@ pub fn download(cx: &mut App) -> Download {
     let url = format!("https://huggingface.co/DjakeDjones/noted-autocomplete-model/resolve/{REVISION}/{FILE}");
     let task = cx
         .background_executor()
-        .spawn(async move { crate::caption::fetch(&folder(), FILE, &url).map_err(|error| error.to_string()) })
+        .spawn(async move { caption::fetch(&folder(), REVISION, FILE, BYTES, &url).map_err(|error| error.to_string()) })
         .shared();
     cx.set_global(Downloading(task.clone()));
     task
@@ -71,7 +81,7 @@ pub fn download(cx: &mut App) -> Download {
 /// How far the running download is, from 0 to 1.
 pub fn progress(cx: &App) -> Option<f32> {
     cx.try_global::<Downloading>().filter(|Downloading(task)| task.peek().is_none())?;
-    let bytes = fs::metadata(folder().join(format!("{FILE}.part"))).map_or(0, |metadata| metadata.len());
+    let bytes = fs::metadata(path().with_added_extension("part")).map_or(0, |metadata| metadata.len());
     Some((bytes as f32 / BYTES as f32).min(1.))
 }
 
@@ -296,7 +306,7 @@ pub fn backend() -> Option<&'static LlamaBackend> {
 fn run(inbox: mpsc::Receiver<Job>) {
     // Returning drops `inbox`, so every request resolves to nothing.
     let Some(backend) = backend() else { return };
-    let model = match LlamaModel::load_from_file(backend, folder().join(FILE), &LlamaModelParams::default()) {
+    let model = match LlamaModel::load_from_file(backend, path(), &LlamaModelParams::default()) {
         Ok(model) => model,
         Err(error) => return eprintln!("can't load the autocomplete model: {error}"),
     };

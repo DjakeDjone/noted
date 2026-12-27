@@ -47,9 +47,15 @@ pub fn save_sort(drafts: &Path, sort: &Sort) -> io::Result<()> {
         Sort::Created => "created".into(),
         Sort::Property(key) => format!("property:{key}"),
     };
-    let file = drafts.with_file_name("sort");
-    fs::create_dir_all(file.parent().unwrap_or(&file))?;
-    fs::write(file, text)
+    replace(&drafts.with_file_name("sort"), text.as_bytes())
+}
+
+/// Swaps in a finished copy, so that a crash or a full disk can't leave half a file.
+pub fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    fs::create_dir_all(path.parent().unwrap_or(path))?;
+    let part = path.with_extension("part");
+    fs::write(&part, bytes)?;
+    fs::rename(part, path)
 }
 
 #[derive(Clone)]
@@ -280,8 +286,8 @@ pub fn backlinks(entries: &[Entry], path: &Path) -> Vec<Entry> {
         .filter(|entry| entry.path != path)
         .filter(|entry| {
             let Ok(text) = fs::read_to_string(&entry.path) else { return false };
-            // Most notes don't mention the name at all; only those are parsed.
-            if !text.to_lowercase().contains(&stem) && !text.contains(&stem.replace(' ', "%20")) {
+            // Most notes don't mention the name at all; only those that do, or may in an encoded link, are parsed.
+            if !text.to_lowercase().contains(&stem) && !text.contains('%') {
                 return false;
             }
             let folder = entry.path.parent().unwrap_or(Path::new(""));
@@ -320,7 +326,71 @@ pub fn relative_link(folder: &Path, path: &Path) -> String {
     let shared = from.iter().zip(&to).take_while(|(a, b)| a == b).count();
     let up = std::iter::repeat_n("..".to_string(), from.len() - shared);
     let down = to[shared..].iter().map(|part| part.as_os_str().to_string_lossy().into_owned());
-    up.chain(down).collect::<Vec<_>>().join("/").replace(' ', "%20")
+    encode(&up.chain(down).collect::<Vec<_>>().join("/"))
+}
+
+/// A path as a link's target. Only what would end or change the link is encoded, so it stays readable.
+pub fn encode(path: &str) -> String {
+    path.replace('%', "%25").replace(' ', "%20").replace('#', "%23")
+}
+
+/// A link's target as a path: `%C3%9C` is `Ü`. As it is, if that doesn't give text.
+pub fn decode(target: &str) -> String {
+    let raw = target.as_bytes();
+    let mut bytes = Vec::with_capacity(raw.len());
+    let mut at = 0;
+    while at < raw.len() {
+        let digit = |ix: usize| raw.get(ix).and_then(|byte| char::from(*byte).to_digit(16));
+        if let (b'%', Some(high), Some(low)) = (raw[at], digit(at + 1), digit(at + 2)) {
+            bytes.push((high * 16 + low) as u8);
+            at += 3;
+        } else {
+            bytes.push(raw[at]);
+            at += 1;
+        }
+    }
+    String::from_utf8(bytes).unwrap_or_else(|_| target.to_string())
+}
+
+/// The names of the image files that lie beside a note with this text.
+pub fn images(text: &str) -> Vec<String> {
+    let doc = crate::markdown::parse(text);
+    let mut names: Vec<String> = doc.lines.iter().flat_map(|line| &line.images).map(|image| decode(&image.target)).collect();
+    names.retain(|name| matches!(Path::new(name).components().collect::<Vec<_>>()[..], [Component::Normal(_)]));
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// Puts a file in `folder` and returns its path. An identical one of that name is reused; beside a different one
+/// it gets a number, as in `image 2.png`.
+pub fn add_file(folder: &Path, name: &str, bytes: &[u8]) -> io::Result<PathBuf> {
+    fs::create_dir_all(folder)?;
+    let mut n = 1;
+    loop {
+        let path = folder.join(numbered(Path::new(name), n));
+        match fs::File::create_new(&path) {
+            Ok(mut file) => {
+                let written = io::Write::write_all(&mut file, bytes);
+                if written.is_err() {
+                    fs::remove_file(&path).ok();
+                }
+                return written.map(|()| path);
+            }
+            Err(error) if error.kind() != io::ErrorKind::AlreadyExists => return Err(error),
+            Err(_) if fs::read(&path).is_ok_and(|existing| existing == bytes) => return Ok(path),
+            Err(_) => n += 1,
+        }
+    }
+}
+
+/// The file's name, from the second on with a number: `a.png`, `a 2.png`.
+fn numbered(path: &Path, n: usize) -> String {
+    if n == 1 {
+        return path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    }
+    let extension = path.extension().map_or(String::new(), |extension| format!(".{}", extension.to_string_lossy()));
+    format!("{} {n}{extension}", name(path))
 }
 
 /// Gives a note another name or place, which must be free.
@@ -337,8 +407,9 @@ pub fn rename(from: &Path, to: &Path) -> io::Result<()> {
 /// `text`, of the note at `path`, with its links changed for notes that move: `moved` gives a path its new
 /// place, or the same one. Links to a note that moves lead to its new place, and if this one does, its relative
 /// links still lead where they did. `entries` are the notes before the move, and `root` is the sidebar folder of
-/// the new places. Call it before moving files. `None` if nothing changed.
-pub fn relink(text: &str, path: &Path, entries: &[Entry], moved: &impl Fn(&Path) -> PathBuf, root: &Path) -> Option<String> {
+/// the new places. `also` is another folder the note's relative links may count from, as a draft's do. Call it
+/// before moving files. `None` if nothing changed.
+pub fn relink(text: &str, path: &Path, entries: &[Entry], moved: &impl Fn(&Path) -> PathBuf, root: &Path, also: Option<&Path>) -> Option<String> {
     let new_path = moved(path);
     let parent = |path: &Path| path.parent().map(Path::to_path_buf).unwrap_or_default();
     let (folder, new_folder) = (&parent(path), &parent(&new_path));
@@ -363,16 +434,16 @@ pub fn relink(text: &str, path: &Path, entries: &[Entry], moved: &impl Fn(&Path)
             }
         } else if folder != new_folder && !wiki && !Path::new(name).is_absolute() {
             // The moved note's own link or image, which counts from its folder.
-            let path = clean(&folder.join(name.replace("%20", " ")));
-            if !path.exists() {
-                continue;
-            }
+            let from = [Some(folder.as_path()), also].into_iter().flatten().map(|base| clean(&base.join(decode(name))));
+            let Some(path) = from.into_iter().find(|path| path.exists()) else { continue };
             relative_link(new_folder, &moved(&path))
         } else {
             continue;
         };
         let source = &text[range.clone()];
-        let Some(at) = (if wiki { source.find(&dest) } else { source.rfind(&dest) }) else { continue };
+        // After the `](`, as the link's text and title may say the same.
+        let open = if wiki { Some(0) } else { source.rfind("](") };
+        let Some(at) = open.and_then(|open| Some(open + source[open..].find(&dest)?)) else { continue };
         // Written as typed: `%20`, or spaces inside `<…>`.
         let new = if source[..at].ends_with('<') || wiki { new.replace("%20", " ") } else { new };
         let new = new + &dest[name.len()..];
@@ -427,11 +498,9 @@ fn trash_into(path: &Path, bin: &Path) -> io::Result<()> {
     let (files, info) = if linux { (bin.join("files"), bin.join("info")) } else { (bin.to_path_buf(), bin.to_path_buf()) };
     fs::create_dir_all(&files)?;
     fs::create_dir_all(&info)?;
-    let file_name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-    let (stem, extension) = (name(path), path.extension().map_or(String::new(), |e| format!(".{}", e.to_string_lossy())));
     let taken = |candidate: &String| files.join(candidate).exists() || info.join(format!("{candidate}.trashinfo")).exists();
     let target = (1..)
-        .map(|n| if n == 1 { file_name.clone() } else { format!("{stem} {n}{extension}") })
+        .map(|n| numbered(path, n))
         .find(|candidate| !taken(candidate))
         .unwrap();
     if linux {
@@ -520,9 +589,8 @@ pub fn opened(recent: &mut Vec<PathBuf>, path: &Path, drafts: &Path) {
     recent.insert(0, path.to_path_buf());
     recent.truncate(30);
     let text: String = recent.iter().map(|path| format!("{}\n", path.display())).collect();
-    let file = recent_file(drafts);
     // Losing the list only loses the ordering in the menu.
-    fs::create_dir_all(file.parent().unwrap_or(&file)).and_then(|()| fs::write(file, text)).ok();
+    replace(&recent_file(drafts), text.as_bytes()).ok();
 }
 
 /// The folders shown in the sidebar, in the order they were added. Kept beside the drafts folder.
@@ -548,8 +616,7 @@ fn read_paths(file: &Path) -> Vec<PathBuf> {
 }
 
 fn write_paths(file: &Path, paths: &[PathBuf]) -> io::Result<()> {
-    fs::create_dir_all(file.parent().unwrap_or(file))?;
-    fs::write(file, paths.iter().map(|path| format!("{}\n", path.display())).collect::<String>())
+    replace(file, paths.iter().map(|path| format!("{}\n", path.display())).collect::<String>().as_bytes())
 }
 
 /// Each note's earlier versions are in a folder of their own, beside the drafts folder.
@@ -651,11 +718,16 @@ pub fn title(text: &str) -> String {
     line.unwrap_or_else(|| "Untitled".into())
 }
 
-/// A file name for a title, without characters that some systems reject.
+/// Whether links can lead to a note or folder of this name: these characters mean something else in them.
+pub fn linkable(name: &str) -> bool {
+    !name.contains(['#', '|', '[', ']'])
+}
+
+/// A file name for a title, without characters that some systems reject or that links can't have.
 pub fn file_name(title: &str) -> String {
     let name: String = title
         .chars()
-        .map(|c| if c.is_control() || "/\\:*?\"<>|".contains(c) { '-' } else { c })
+        .map(|c| if c.is_control() || "/\\:*?\"<>|#[]".contains(c) { '-' } else { c })
         .collect();
     format!("{}.md", name.trim_matches(['.', ' ']))
 }
@@ -693,7 +765,7 @@ pub fn initial(argument: &Path) -> io::Result<(PathBuf, Option<PathBuf>)> {
 
 /// Where a link inside a note leads. Wiki links may name a note that doesn't exist yet.
 pub fn resolve(folder: &Path, target: &str, wiki: bool) -> Option<PathBuf> {
-    let target = target.split('#').next()?.replace("%20", " ");
+    let target = decode(target.split('#').next()?);
     let relative = Path::new(&target);
     let plain = relative
         .components()
@@ -748,6 +820,8 @@ mod tests {
         assert_eq!(title(" \n# "), "Untitled");
         assert_eq!(file_name("a/b: c?"), "a-b- c-.md");
         assert_eq!(file_name("../x"), "-x.md");
+        assert_eq!(file_name("C# [x]"), "C- -x-.md");
+        assert!(linkable("Ünï (2) & co") && !linkable("C# notes"));
         assert_eq!(title("---\ntags: [a]\n---\n# Trip"), "Trip");
     }
 
@@ -788,7 +862,7 @@ mod tests {
         // In a note in `folder`, or for another `new_folder` in the note that moves.
         let relink = |text: &str, folder: &Path, new_folder: &Path| {
             let path = if folder == new_folder { folder.join("Me.md") } else { from.clone() };
-            relink(text, &path, &entries, &moved, &root)
+            relink(text, &path, &entries, &moved, &root, None)
         };
 
         let text = "[[Old]] [[old|it]] [[Old#Part]] ![[Old]] [[Older]] [a](Old.md) [b](Old.md#x) [c](Old.mdx) `[[Old]]` Old";
@@ -800,9 +874,12 @@ mod tests {
         let work = root.join("Work");
         assert_eq!(relink("[a](../Old.md) [[Old.md]]", &work, &work).unwrap(), "[a](../Projects/New%20name.md) [[New name.md]]");
         let (x, y) = (work.join("x.md"), root.join("Projects/y.md"));
-        assert_eq!(super::relink("[[Work/x|it]] [[x]]", &root.join("Me.md"), &entries, &|path| if path == x { y.clone() } else { path.into() }, &root).unwrap(), "[[Projects/y|it]] [[y]]");
+        assert_eq!(super::relink("[[Work/x|it]] [[x]]", &root.join("Me.md"), &entries, &|path| if path == x { y.clone() } else { path.into() }, &root, None).unwrap(), "[[Projects/y|it]] [[y]]");
         assert_eq!(relink("[a](<../Old.md>)", &work, &work).unwrap(), "[a](<../Projects/New name.md>)");
         assert_eq!(relink("[[Older]] [x](Work/x.md)", &root, &root), None);
+        // Only the address changes, not a text or title that says the same.
+        assert_eq!(relink("[Old.md](Old.md \"Old.md\")", &root, &root).unwrap(), "[Old.md](Projects/New%20name.md \"Old.md\")");
+        assert_eq!(relink("[a](%4Fld.md)", &root, &root).unwrap(), "[a](Projects/New%20name.md)");
         // The moved note's own links still lead where they did.
         assert_eq!(
             relink("[x](Work/x.md) ![p](pic.png) [web](https://a.b/c) [gone](missing.md) [me](Old.md)", &root, &root.join("Projects")).unwrap(),
@@ -812,14 +889,15 @@ mod tests {
         fs::write(work.join("z.md"), "").unwrap();
         let entries = tree(&root, &Sort::Name);
         let jobs = |path: &Path| path.strip_prefix(&work).map_or(path.to_path_buf(), |rest| root.join("Jobs").join(rest));
-        let into = super::relink("[x](Work/x.md) [[Work/x]] [[x]] [[Work/x\\|it]] [o](Old.md)", &root.join("Old.md"), &entries, &jobs, &root);
+        let into = super::relink("[x](Work/x.md) [[Work/x]] [[x]] [[Work/x\\|it]] [o](Old.md)", &root.join("Old.md"), &entries, &jobs, &root, None);
         assert_eq!(into.unwrap(), "[x](Jobs/x.md) [[Jobs/x]] [[x]] [[Jobs/x\\|it]] [o](Old.md)");
-        let within = |text: &str| super::relink(text, &work.join("z.md"), &entries, &jobs, &root);
+        let within = |text: &str| super::relink(text, &work.join("z.md"), &entries, &jobs, &root, None);
         assert_eq!(within("[x](x.md) [o](../Old.md) ![p](../pic.png) [[x]]"), None);
         assert_eq!(within("[[Work/x]]").unwrap(), "[[Jobs/x]]");
         let link = |folder: &str, path: &str| relative_link(Path::new(folder), Path::new(path));
         assert_eq!(link("/n/a", "/n/a/My note.md"), "My%20note.md");
         assert_eq!(link("/n/a", "/n/a/b/c.md"), "b/c.md");
+        assert_eq!(link("/n", "/n/C# 5%20.md"), "C%23%205%2520.md");
         assert_eq!(link("/n/a/b", "/n/x/c.md"), "../../x/c.md");
         fs::remove_dir_all(root).unwrap();
     }
@@ -862,6 +940,28 @@ mod tests {
     }
 
     #[test]
+    fn added_files_never_replace_others() {
+        let folder = folder("add");
+        let add = |bytes: &[u8]| add_file(&folder, "a b.png", bytes).unwrap().file_name().unwrap().to_string_lossy().into_owned();
+        assert_eq!([add(b"one"), add(b"two"), add(b"one"), add(b"two")], ["a b.png", "a b 2.png", "a b.png", "a b 2.png"]);
+        assert_eq!(fs::read(folder.join("a b.png")).unwrap(), b"one");
+        assert_eq!(images("![](b%20c.png) ![x](a.png) ![](a.png) ![](../up.png) ![](https://x.y/z.png)"), ["a.png", "b c.png"]);
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn a_failed_write_keeps_the_old_list() {
+        let root = folder("replace");
+        let drafts = root.join("drafts");
+        save_folders(&drafts, &["/a".into()]).unwrap();
+        // Its copy can't be written, as on a full disk.
+        fs::create_dir(root.join("folders.part")).unwrap();
+        assert!(save_folders(&drafts, &["/b".into()]).is_err());
+        assert_eq!(folders(&drafts), [PathBuf::from("/a")]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn trashed_notes_can_come_back() {
         let root = folder("trash");
         let path = root.join("gone soon.md");
@@ -894,6 +994,15 @@ mod tests {
         fs::write(folder.join("b c.md"), "").unwrap();
         assert_eq!(resolve(&folder, "b%20c.md#x", false), Some(folder.join("b c.md")));
         assert_eq!(resolve(&folder, "missing.md", false), None);
+        for name in ["Übersicht.md", "C# 5%20.md"] {
+            fs::write(folder.join(name), "[x](%C3%9Cbersicht.md)").unwrap();
+            assert_eq!(resolve(&folder, &encode(name), false), Some(folder.join(name)));
+        }
+        assert_eq!(resolve(&folder, "%C3%9Cbersicht.md", false), Some(folder.join("Übersicht.md")));
+        assert_eq!(backlinks(&list(&folder), &folder.join("Übersicht.md")).len(), 1);
+        // Not text once decoded, or not encoded at all.
+        assert_eq!(["%FF", "100%", "%zz", "%+1", "a%2"].map(decode), ["%FF", "100%", "%zz", "%+1", "a%2"]);
+        assert_eq!(resolve(&folder, "%2Fetc%2Fpasswd", true), None);
         assert_eq!(resolve(&folder, "v1.2 plan", true), Some(folder.join("v1.2 plan.md")));
         assert_eq!(resolve(&folder, "/etc/passwd", true), None);
         assert_eq!(resolve(&folder, "file:///etc/passwd", false), None);

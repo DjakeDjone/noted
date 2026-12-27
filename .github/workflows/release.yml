@@ -1,5 +1,5 @@
 # Builds Noted for Linux when a version tag (v0.1.0, …) is pushed, and attaches it to that tag's GitHub release.
-# Pushes to main only build: a cache saved there is the only one every tag can restore (tags can't share theirs).
+# Pushes to main only build and test: a cache saved there is the only one every tag can restore (tags can't share theirs).
 name: Release
 
 on:
@@ -7,7 +7,7 @@ on:
     tags: ["v*"]
     branches: [main]
     # Not checked for tags.
-    paths-ignore: ["**.md", "autocomplete/**", "store/**"]
+    paths-ignore: ["**.md", "autocomplete/**"]
 
 # A newer push to main replaces a build still running for it; a release always finishes.
 concurrency:
@@ -35,6 +35,13 @@ jobs:
         with:
           # Only main saves, so tags don't fill the 10 GB cache limit with copies only they can use.
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo test --release --locked
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: store/go.mod
+          cache: false
+      - run: go test ./...
+        working-directory: store
       - run: cargo build --release --locked
       - name: Package
         if: github.ref_type == 'tag'
