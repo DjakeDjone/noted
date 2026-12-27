@@ -4,12 +4,20 @@
 <main>
   <h1>Plugins for Noted</h1>
   <p>To install one, open the menu in <a href="https://github.com/DjakeDjone/noted">Noted</a> with Ctrl+K and choose <strong>Plugins</strong>.</p>
+  <form role="search">
+    <input type="search" name="q" value="{{.Query}}" placeholder="Search plugins" aria-label="Search plugins">
+    <button>Search</button>
+  </form>
+  {{- if .Plugins}}
   <ul class="plugins">
-    {{- range .}}
+    {{- range .Plugins}}
     <li>
       <a href="/plugins/{{.ID}}">{{.Name}}</a>
       <p>{{.Description}}</p>
     </li>
     {{- end}}
   </ul>
+  {{- else}}
+  <p>No plugins found. <a href="/">Show all</a></p>
+  {{- end}}
 </main>

@@ -49,6 +49,17 @@ func TestStore(t *testing.T) {
 			t.Errorf("%s: %d, want %d", path, w.Code, want)
 		}
 	}
+	for query, want := range map[string]string{"": "all", "TASKS": "tasks", "code+pie": "charts", "tasks+pie": "", "%3Cb%3E": ""} {
+		body := get("/?q=" + query).Body.String()
+		for _, p := range plugins {
+			if got := strings.Contains(body, `"/plugins/`+p.ID+`"`); got != (want == "all" || want == p.ID) {
+				t.Errorf("search %q: %s is %v", query, p.ID, got)
+			}
+		}
+		if strings.Contains(body, "<b>") {
+			t.Error("the query is not escaped")
+		}
+	}
 	if w := get("/", "If-None-Match", get("/").Header().Get("ETag")); w.Code != http.StatusNotModified {
 		t.Errorf("unchanged page: %d", w.Code)
 	}

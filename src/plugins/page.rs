@@ -2,9 +2,10 @@
 
 use super::{Manifest, Message, Plugins, engine};
 use crate::{
-    editor::{COLUMN, GUTTER},
+    editor::{COLUMN, Editor, EditorEvent, GUTTER},
     fonts,
-    palette::opening,
+    icons::icon,
+    palette::{lowercase, opening},
     settings::{close_button, group, labeled, section, switch, toggle},
     theme::{self, px},
 };
@@ -35,6 +36,7 @@ enum Store {
 
 pub struct Page {
     focus: FocusHandle,
+    query: Entity<Editor>,
     store: Store,
     /// The plugin being downloaded.
     busy: Option<String>,
@@ -64,6 +66,12 @@ fn newer(a: &str, b: &str) -> bool {
     parts(a) > parts(b)
 }
 
+/// Whether every word of the query is in the plugin's name or description, as in the store's own search.
+fn matches(plugin: &Manifest, query: &str) -> bool {
+    let text = lowercase(&format!("{} {}", plugin.name, plugin.description));
+    lowercase(query).split_whitespace().all(|word| text.contains(word))
+}
+
 /// Downloads a plugin, which must be the one that was `shown`: nobody agreed to other permissions.
 fn download(shown: &Manifest) -> Result<(Manifest, String), String> {
     let json = get(&format!("/api/plugins/{}", shown.id))?;
@@ -77,8 +85,9 @@ fn download(shown: &Manifest) -> Result<(Manifest, String), String> {
 
 impl Page {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let focus = cx.focus_handle();
-        window.focus(&focus);
+        let query = cx.new(|cx| Editor::field(COLUMN - 60., "Search plugins", cx));
+        cx.subscribe(&query, |_, _, _: &EditorEvent, cx| cx.notify()).detach();
+        window.focus(&query.focus_handle(cx));
         cx.observe_global::<Plugins>(|_, cx| cx.notify()).detach();
         cx.spawn(async move |this, cx| {
             let listed = cx.background_spawn(async { list() }).await;
@@ -97,7 +106,7 @@ impl Page {
             .ok();
         })
         .detach();
-        Self { focus, store: Store::Loading, busy: None }
+        Self { focus: cx.focus_handle(), query, store: Store::Loading, busy: None }
     }
 
     /// Runs `then` once the user agrees to what a plugin may do.
@@ -204,10 +213,10 @@ impl Page {
             .into_any_element()
     }
 
-    fn installed(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    fn installed(&self, query: &str, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let plugins = cx.global::<Plugins>();
         let mut rows = Vec::new();
-        for plugin in &plugins.installed {
+        for plugin in plugins.installed.iter().filter(|plugin| matches(&plugin.manifest, query)) {
             let (manifest, on) = (plugin.manifest.clone(), plugin.is_on());
             let newer = match &self.store {
                 Store::Listed(listed) => listed.iter().find(|other| other.id == manifest.id && newer(&other.version, &manifest.version)),
@@ -277,9 +286,9 @@ impl Page {
         rows
     }
 
-    fn available(&self, plugins: &[Manifest], cx: &mut Context<Self>) -> Vec<AnyElement> {
+    fn available(&self, plugins: &[Manifest], query: &str, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let new = plugins.iter().filter(|plugin| !cx.global::<Plugins>().installed.iter().any(|installed| installed.manifest.id == plugin.id));
-        let new: Vec<Manifest> = new.cloned().collect();
+        let new: Vec<Manifest> = new.filter(|plugin| matches(plugin, query)).cloned().collect();
         new.into_iter()
             .map(|plugin| {
                 let control = if self.busy.as_ref() == Some(&plugin.id) {
@@ -302,12 +311,14 @@ impl Page {
 impl Render for Page {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let note = |text: String| div().px(px(4.)).text_size(px(12.5)).text_color(theme::muted()).child(text).into_any_element();
-        let installed = self.installed(cx);
+        let query = self.query.read(cx).text().to_string();
+        let installed = self.installed(&query, cx);
         let store = match &self.store {
             Store::Loading => note("Looking for plugins…".into()),
             Store::Failed(error) => note(format!("Can't reach the store: {error}")),
-            Store::Listed(plugins) => match self.available(plugins, cx) {
-                rows if rows.is_empty() => note("You have every plugin there is.".into()),
+            Store::Listed(plugins) => match self.available(plugins, &query, cx) {
+                rows if rows.is_empty() && query.trim().is_empty() => note("You have every plugin there is.".into()),
+                rows if rows.is_empty() => note(if installed.is_empty() { "No plugins found." } else { "No other plugins found." }.into()),
                 rows => group(rows).into_any_element(),
             },
         };
@@ -355,10 +366,37 @@ impl Render for Page {
                             })))
                             .child(close_button().on_click(cx.listener(|_, _, _, cx| cx.emit(PageEvent::Close)))),
                     )
+                    .child(
+                        div()
+                            .mt(px(16.))
+                            .px(px(14.))
+                            .py(px(6.))
+                            .flex()
+                            .items_center()
+                            .gap(px(10.))
+                            .rounded(px(10.))
+                            .border_1()
+                            .border_color(theme::outline())
+                            .child(icon("search", 15.).text_color(theme::muted()))
+                            .child(div().h(px(27.)).flex_1().min_w_0().overflow_hidden().child(self.query.clone())),
+                    )
                     .when(!installed.is_empty(), |this| this.child(section("INSTALLED")).child(group(installed)))
                     .child(section("STORE"))
                     .child(store),
             )
             .with_animation("plugins", opening(), |page, t| page.opacity(t))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Manifest, json, matches};
+
+    #[test]
+    fn search_takes_words_in_any_order() {
+        let plugin = Manifest::parse(&json!({ "id": "charts", "name": "Charts", "version": "1", "description": "Draws pie charts." })).unwrap();
+        for (query, found) in [("", true), (" ", true), ("PIE chart", true), ("pie table", false)] {
+            assert_eq!(matches(&plugin, query), found, "{query:?}");
+        }
     }
 }

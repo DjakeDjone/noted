@@ -107,6 +107,19 @@ func read(files fs.FS, id string) (p Plugin, err error) {
 	return p, nil
 }
 
+// search returns the plugins with every word of the query in their name or description, as Noted's plugins page does.
+func search(plugins []Plugin, query string) []Plugin {
+	words := strings.Fields(strings.ToLower(query))
+	var found []Plugin
+	for _, p := range plugins {
+		text := strings.ToLower(p.Name + " " + p.Description)
+		if !slices.ContainsFunc(words, func(word string) bool { return !strings.Contains(text, word) }) {
+			found = append(found, p)
+		}
+	}
+	return found
+}
+
 // page serves bytes that only change with a deploy.
 func page(contentType string, body []byte) http.HandlerFunc {
 	tag := fmt.Sprintf(`"%x"`, sha256.Sum256(body))
@@ -117,12 +130,12 @@ func page(contentType string, body []byte) http.HandlerFunc {
 		// Always asks whether it changed, so an update is seen at once.
 		h.Set("Cache-Control", "no-cache")
 		h.Set("X-Content-Type-Options", "nosniff")
-		h.Set("Content-Security-Policy", "default-src 'none'; style-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+		h.Set("Content-Security-Policy", "default-src 'none'; style-src 'self'; img-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
 		http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(body))
 	}
 }
 
-// routes prepares every answer once, as nothing changes while the store runs.
+// routes prepares every answer but the search once, as nothing changes while the store runs.
 func routes(plugins []Plugin) (http.Handler, error) {
 	tmpl, err := template.New("").Funcs(template.FuncMap{"can": func(name string) string { return permissions[name] }}).ParseFS(pages, "pages/*.html")
 	if err != nil {
@@ -167,8 +180,17 @@ func routes(plugins []Plugin) (http.Handler, error) {
 		p.Main = ""
 		listed = append(listed, p)
 	}
+	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
+		query := r.FormValue("q")
+		var b bytes.Buffer
+		if err := tmpl.ExecuteTemplate(&b, "index.html", map[string]any{"Query": query, "Plugins": search(listed, query)}); err != nil {
+			slog.Error("index", "error", err)
+			http.Error(w, "Something went wrong", http.StatusInternalServerError)
+			return
+		}
+		page("text/html; charset=utf-8", b.Bytes())(w, r)
+	})
 	return mux, errors.Join(
-		html("GET /{$}", "index.html", listed),
 		html("GET /docs", "docs.html", nil),
 		api("GET /api/plugins", map[string]any{"plugins": listed}),
 	)
