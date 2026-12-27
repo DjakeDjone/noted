@@ -156,8 +156,7 @@ mod tests {
 
     #[test]
     fn an_older_pdf_stays_until_the_new_one_is_there() {
-        let folder = std::env::temp_dir().join(format!("noted-test-{}-export", std::process::id()));
-        std::fs::create_dir_all(&folder).unwrap();
+        let folder = crate::notes::test_folder("export");
         let (printed, out) = (folder.join("new.pdf"), folder.join("report.pdf"));
         std::fs::write(&out, "old").unwrap();
         assert!(super::put(&printed, &out).is_err());

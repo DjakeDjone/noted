@@ -213,7 +213,7 @@ fn serve(host: &Rc<Host>, messages: Receiver<Message>, send: &impl Fn(Outcome)) 
             let class: Js = module.namespace()?.get("default").unwrap_or(Js::new_undefined(ctx.clone()));
             api.get::<_, Function>("load")?.call::<_, ()>((class, data))
         })?;
-        let mut outcome = host.finish(&ctx, &api, None)?;
+        let mut outcome = host.finish(&ctx, &api, None);
         // One that doesn't get through its onload has nothing to offer.
         outcome.stopped = outcome.error.is_some();
         let stopped = outcome.stopped;
@@ -251,7 +251,7 @@ fn serve(host: &Rc<Host>, messages: Receiver<Message>, send: &impl Fn(Outcome)) 
                 // Only the newest text matters.
                 Message::Note { event: "change", .. } if waiting.iter().any(|next| matches!(next, Message::Note { .. })) => continue,
                 Message::Notes if waiting.iter().any(|next| matches!(next, Message::Notes)) => continue,
-                message => send(host.handle(&ctx, &api, message)?),
+                message => send(host.handle(&ctx, &api, message)),
             }
             strikes += u32::from(host.overran.get());
             if strikes >= STRIKES {
@@ -281,7 +281,7 @@ impl Host {
         jobs.and(result)
     }
 
-    fn handle<'js>(&self, ctx: &Ctx<'js>, api: &Object<'js>, message: Message) -> Result<Outcome, String> {
+    fn handle<'js>(&self, ctx: &Ctx<'js>, api: &Object<'js>, message: Message) -> Outcome {
         let (mut json, note, limit, refresh) = match message {
             Message::Note { event, note, from } => {
                 (json!({ "kind": "note", "event": event, "from": from.map(|from| from.to_string_lossy().into_owned()) }), Some((note, None)), EVENT_LIMIT, false)
@@ -305,28 +305,28 @@ impl Host {
         let handled = self.limited(ctx, limit, || api.get::<_, Function>("handle")?.call::<_, ()>((json,)));
         // Also after an error, so that nothing of it is left for the next message.
         let note = note.map(|(note, _)| note).or_else(|| self.shared().open.clone());
-        let mut outcome = self.finish(ctx, api, note)?;
+        let mut outcome = self.finish(ctx, api, note);
         outcome.refresh = refresh;
         if let Err(error) = handled {
             outcome.edits.clear();
             outcome.error = Some(error);
         }
-        Ok(outcome)
+        outcome
     }
 
-    /// Collects what the plugin wants. `Err` if the engine is beyond use.
-    fn finish<'js>(&self, ctx: &Ctx<'js>, api: &Object<'js>, note: Option<Open>) -> Result<Outcome, String> {
+    /// Collects what the plugin wants.
+    fn finish<'js>(&self, ctx: &Ctx<'js>, api: &Object<'js>, note: Option<Open>) -> Outcome {
         // An overrun is counted once, not again for drawing panels in time.
         let overran = self.overran.replace(false);
         let finished = self.limited(ctx, EVENT_LIMIT, || api.get::<_, Function>("finish")?.call::<_, String>(()));
         self.overran.set(overran || self.overran.get());
         let json = match finished {
             Ok(json) => json,
-            Err(error) => return Ok(Outcome { error: Some(error), wrote: self.wrote.take(), ..Outcome::default() }),
+            Err(error) => return Outcome { error: Some(error), wrote: self.wrote.take(), ..Outcome::default() },
         };
         let json: Value = match serde_json::from_str(&json) {
             Ok(json) => json,
-            Err(error) => return Ok(Outcome { error: Some(error.to_string()), wrote: self.wrote.take(), ..Outcome::default() }),
+            Err(error) => return Outcome { error: Some(error.to_string()), wrote: self.wrote.take(), ..Outcome::default() },
         };
         let string = |value: &Value| value.as_str().map(str::to_string);
         let mut outcome = Outcome {
@@ -367,7 +367,7 @@ impl Host {
                 outcome.edits.push(Edit { path: note.path, base: note.text, text, selection });
             }
         }
-        Ok(outcome)
+        outcome
     }
 
     fn block<'js>(&self, ctx: &Ctx<'js>, api: &Object<'js>, language: &str, source: &str, view: &str) -> Result<Arc<Drawing>, String> {

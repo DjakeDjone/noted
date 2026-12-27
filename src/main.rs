@@ -2,6 +2,7 @@ mod caption;
 mod commands;
 mod complete;
 mod diagram;
+mod download;
 mod editor;
 mod export;
 mod find;
@@ -878,10 +879,17 @@ impl Workspace {
             self.fail(format!("Saved, but the draft is still there: {error}"));
         }
         self.enter_folder();
+        self.follow(from, Some(text), window, cx);
+    }
+
+    /// Goes on with the note at its new path, where it was `from` before, and shows its `text` if that changed.
+    fn follow(&mut self, from: PathBuf, text: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         self.editor.update(cx, |editor, cx| {
             editor.set_directory(self.note.folder());
             editor.set_path(self.note.path.clone());
-            if text != editor.text() {
+            if let Some(text) = text
+                && text != editor.text()
+            {
                 editor.reload(text, cx);
             }
         });
@@ -889,6 +897,7 @@ impl Workspace {
         self.update_title(window, cx);
         self.tell("rename", Some(from), cx);
         self.list_notes(cx);
+        cx.notify();
     }
 
     /// `text`, of the note at `from`, as it has to be at `to`, so that its links and images still work there. A
@@ -1026,22 +1035,11 @@ impl Workspace {
             self.fail(format!("Renamed, but {stale} notes still link to the old name"));
         }
         let mut note = Note::new(self.note.path.clone());
-        let text = note.read();
-        self.editor.update(cx, |editor, cx| {
-            editor.set_directory(self.note.folder());
-            editor.set_path(self.note.path.clone());
-            if let Ok(Some(text)) = text {
-                self.note = note;
-                if text != editor.text() {
-                    editor.reload(text, cx);
-                }
-            }
-        });
-        notes::opened(&mut self.recent, &self.note.path, &self.drafts);
-        self.update_title(window, cx);
-        self.tell("rename", Some(old), cx);
-        self.list_notes(cx);
-        cx.notify();
+        let text = note.read().ok().flatten();
+        if text.is_some() {
+            self.note = note;
+        }
+        self.follow(old, text, window, cx);
     }
 
     /// The notes with links that `moved`, which gives each path its new place, changes, and their new texts. To be
@@ -1326,28 +1324,15 @@ impl Workspace {
         }
         let versions = notes::move_versions(&self.drafts, &from, &to);
         let mut note = Note::new(to);
-        let text = note.read();
+        let text = note.read().ok().flatten();
         self.note = note;
         self.enter_folder();
-        self.editor.update(cx, |editor, cx| {
-            editor.set_directory(self.note.folder());
-            editor.set_path(self.note.path.clone());
-            if let Ok(Some(text)) = text
-                && text != editor.text()
-            {
-                editor.reload(text, cx);
-            }
-        });
-        self.tell("rename", Some(from.clone()), cx);
         self.recent.retain(|path| *path != from);
-        notes::opened(&mut self.recent, &self.note.path, &self.drafts);
         self.error = (stale > 0).then(|| format!("Renamed, but {stale} notes still link to “{old}”").into());
         if let Err(error) = versions {
             self.fail(format!("Renamed, but its earlier versions stay behind: {error}"));
         }
-        self.update_title(window, cx);
-        self.list_notes(cx);
-        cx.notify();
+        self.follow(from, text, window, cx);
     }
 
     /// Asks, then moves the note to the trash and opens the next one.
@@ -2081,14 +2066,14 @@ fn main() {
     fonts::application().with_assets(icons::Icons).run(move |cx| {
         fonts::install(cx);
         theme::load();
-        complete::adopt();
-        caption::adopt();
+        complete::MODEL.adopt();
+        caption::MODEL.adopt();
         if theme::autocomplete() {
-            if complete::downloaded() {
+            if complete::MODEL.downloaded() {
                 complete::warm();
             } else {
                 // A new version of Noted may bring a new model.
-                drop(complete::download(cx));
+                drop(complete::MODEL.download(cx));
             }
         }
         commands::bind_keys(cx);
@@ -2121,20 +2106,13 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{Plugins, TELL_DELAY, Workspace, commands, notes};
+    use super::{Plugins, TELL_DELAY, Workspace, commands, notes::{self, test_folder as temp}};
     use gpui::{BorrowAppContext, TestAppContext};
     use std::{
         fs,
-        path::{Path, PathBuf},
+        path::Path,
         time::{Duration, Instant},
     };
-
-    /// A folder of the test's own.
-    fn temp(name: &str) -> PathBuf {
-        let path = std::env::temp_dir().join(format!("noted-test-{}-{name}", std::process::id()));
-        fs::create_dir_all(&path).unwrap();
-        path
-    }
 
     #[gpui::test]
     fn the_menu_opens_notes_and_runs_commands(cx: &mut TestAppContext) {

@@ -757,7 +757,7 @@ impl Editor {
             self.suggested = Instant::now();
             return cx.notify();
         }
-        if !complete::downloaded() {
+        if !complete::MODEL.downloaded() {
             return;
         }
         // `select` drops this task, so when it gets to the end, the text and caret are still the same.
@@ -1946,7 +1946,7 @@ impl Editor {
         let directory = self.directory.clone();
         self.describing.push(link.clone());
         // Waits for the model if it is still downloading.
-        let download = caption::download(cx);
+        let download = caption::MODEL.download(cx);
         let caption = cx.background_spawn(async move {
             download.await.map_err(std::io::Error::other)?;
             caption::describe(&bytes)
@@ -2763,9 +2763,9 @@ impl Editor {
                     Some(shake) if Arc::ptr_eq(&shake.graph, &graph) => shake,
                     Some(shake) => {
                         self.shaking.take_if(|shaking| shaking.line == last);
-                        shake.redrawn(graph.clone())
+                        shake.redrawn(graph)
                     }
-                    None => Shake::new(graph.clone()),
+                    None => Shake::new(graph),
                 };
                 let shake = self.shakes.entry(last).or_insert(shake);
                 // Only diagrams on screen animate, and only until they settle.
@@ -3705,8 +3705,17 @@ mod tests {
     /// Opens `text` with the caret at `|`, presses keys, and returns the result the same way.
     /// `'…'` types text, anything else is a keystroke.
     fn press(cx: &mut TestAppContext, text: &str, keys: &[&str]) -> String {
-        let caret = text.find('|').unwrap();
-        let (editor, cx) = open(cx, &text.replacen('|', "", 1));
+        press_at('|', cx, text, keys)
+    }
+
+    /// Like `press`, with the caret at `^`, since tables are full of `|`.
+    fn press_in_table(cx: &mut TestAppContext, text: &str, keys: &[&str]) -> String {
+        press_at('^', cx, text, keys)
+    }
+
+    fn press_at(mark: char, cx: &mut TestAppContext, text: &str, keys: &[&str]) -> String {
+        let caret = text.find(mark).unwrap();
+        let (editor, cx) = open(cx, &text.replacen(mark, "", 1));
         editor.update(cx, |editor, cx| editor.select(caret, caret, cx));
         cx.run_until_parked();
         for key in keys {
@@ -3719,9 +3728,9 @@ mod tests {
             assert_eq!(editor.list.item_count(), editor.doc.lines.len());
             let mut text = editor.text.clone();
             let range = editor.selection();
-            text.insert(range.end, '|');
+            text.insert(range.end, mark);
             if !range.is_empty() {
-                text.insert(range.start, '|');
+                text.insert(range.start, mark);
             }
             text
         })
@@ -3852,16 +3861,19 @@ mod tests {
         assert_eq!(press(cx, "```\n:rocket|\n```", &["':'"]), "```\n:rocket:|\n```");
     }
 
-    #[gpui::test]
-    fn double_brackets_offer_notes_and_footnotes_jump(cx: &mut TestAppContext) {
-        let (editor, cx) = open(cx, "");
-        let entry = |name: &str, folder: &str| crate::notes::Entry {
+    fn entry(name: &str, folder: &str) -> crate::notes::Entry {
+        crate::notes::Entry {
             path: PathBuf::from(format!("/n/{folder}/{name}.md")),
             name: name.into(),
             draft: false,
             folder: folder.into(),
             root: PathBuf::new(),
-        };
+        }
+    }
+
+    #[gpui::test]
+    fn double_brackets_offer_notes_and_footnotes_jump(cx: &mut TestAppContext) {
+        let (editor, cx) = open(cx, "");
         editor.update(cx, |editor, _| editor.set_notes(&[entry("Plan", ""), entry("Plan", "Old"), entry("Recipes", "")]));
         cx.simulate_input("See [[rec");
         cx.simulate_keystrokes("enter");
@@ -3877,13 +3889,6 @@ mod tests {
     #[gpui::test]
     fn markdown_links_offer_note_paths(cx: &mut TestAppContext) {
         let (editor, cx) = open(cx, "");
-        let entry = |name: &str, folder: &str| crate::notes::Entry {
-            path: PathBuf::from(format!("/n/{folder}/{name}.md")),
-            name: name.into(),
-            draft: false,
-            folder: folder.into(),
-            root: PathBuf::new(),
-        };
         editor.update(cx, |editor, _| {
             editor.set_directory("/n/Work".into());
             editor.set_notes(&[entry("Big plan", "Work"), entry("Recipes", "")]);
@@ -3947,8 +3952,7 @@ mod tests {
 
     #[gpui::test]
     fn pasting_an_image_saves_it_beside_the_note(cx: &mut TestAppContext) {
-        let folder = std::env::temp_dir().join(format!("noted-test-{}-paste", std::process::id()));
-        std::fs::create_dir_all(&folder).unwrap();
+        let folder = crate::notes::test_folder("paste");
         let (editor, cx) = open(cx, "");
         editor.update(cx, |editor, _| editor.set_directory(folder.clone()));
         let image = gpui::Image::from_bytes(gpui::ImageFormat::Png, b"png".to_vec());
@@ -3970,7 +3974,7 @@ mod tests {
 
     #[gpui::test]
     fn dropped_images_are_linked_and_resized(cx: &mut TestAppContext) {
-        let folder = std::env::temp_dir().join(format!("noted-test-{}-drop", std::process::id()));
+        let folder = crate::notes::test_folder("drop");
         std::fs::create_dir_all(folder.join("note")).unwrap();
         std::fs::write(folder.join("a.png"), b"png").unwrap();
         std::fs::write(folder.join("b.txt"), b"text").unwrap();
@@ -4388,25 +4392,6 @@ mod tests {
         assert!(!blink(cx));
         cx.simulate_input("!");
         assert!(editor.read_with(cx, |editor, _| editor.caret_on));
-    }
-
-    /// Like `press`, with the caret at `^`, since tables are full of `|`.
-    fn press_in_table(cx: &mut TestAppContext, text: &str, keys: &[&str]) -> String {
-        let caret = text.find('^').unwrap();
-        let (editor, cx) = open(cx, &text.replacen('^', "", 1));
-        editor.update(cx, |editor, cx| editor.select(caret, caret, cx));
-        cx.run_until_parked();
-        for key in keys {
-            match key.strip_prefix('\'') {
-                Some(text) => cx.simulate_input(text.trim_end_matches('\'')),
-                None => cx.simulate_keystrokes(key),
-            }
-        }
-        editor.read_with(cx, |editor, _| {
-            let mut text = editor.text.clone();
-            text.insert(editor.head, '^');
-            text
-        })
     }
 
     #[gpui::test]

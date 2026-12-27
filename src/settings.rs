@@ -2,6 +2,7 @@
 
 use crate::{
     caption, complete,
+    download::Download,
     editor::{COLUMN, GUTTER},
     icons::icon,
     palette::opening,
@@ -46,10 +47,10 @@ impl Settings {
     /// Turning captions on starts the model download, which goes on after the settings close.
     fn toggle_captions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.apply(theme::current_index(), theme::translucent(), !theme::captions(), window, cx);
-        if !theme::captions() || caption::downloaded() {
+        if !theme::captions() || caption::MODEL.downloaded() {
             return;
         }
-        let download = caption::download(cx);
+        let download = caption::MODEL.download(cx);
         self.watch(download, "captioning", cx);
     }
 
@@ -60,14 +61,14 @@ impl Settings {
         if !theme::autocomplete() {
             return;
         }
-        if complete::downloaded() {
+        if complete::MODEL.downloaded() {
             return complete::warm();
         }
-        let download = complete::download(cx);
+        let download = complete::MODEL.download(cx);
         self.watch(download, "autocomplete", cx);
     }
 
-    fn watch(&mut self, download: caption::Download, model: &'static str, cx: &mut Context<Self>) {
+    fn watch(&mut self, download: Download, model: &'static str, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             // Redraws the progress until the download ends.
             while download.peek().is_none() {
@@ -243,7 +244,7 @@ impl Render for Settings {
             toggle(
                 "autocomplete",
                 "Suggest how lines go on",
-                match complete::progress(cx) {
+                match complete::MODEL.progress(cx) {
                     Some(done) => format!("Downloading the model… {:.0}%", done * 100.),
                     None => format!("Grey text after the caret, Tab accepts it. A {} model that runs offline", complete::SIZE),
                 },
@@ -328,7 +329,7 @@ impl Render for Settings {
                         toggle(
                             "captions",
                             "Describe added images",
-                            match caption::progress(cx) {
+                            match caption::MODEL.progress(cx) {
                                 Some(done) => format!("Downloading the model… {:.0}%", done * 100.),
                                 None => format!("Writes alt text with a {} model that runs offline", caption::SIZE),
                             },

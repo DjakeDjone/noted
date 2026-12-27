@@ -780,15 +780,17 @@ pub fn resolve(folder: &Path, target: &str, wiki: bool) -> Option<PathBuf> {
     (is_markdown(&path) && path.is_file()).then_some(path)
 }
 
+/// A folder of one test's own, so each needs another `name`.
+#[cfg(test)]
+pub fn test_folder(name: &str) -> PathBuf {
+    let path = std::env::temp_dir().join(format!("noted-test-{}-{name}", std::process::id()));
+    fs::create_dir_all(&path).unwrap();
+    path
+}
+
 #[cfg(test)]
 mod tests {
-    use super::*;
-
-    fn folder(name: &str) -> PathBuf {
-        let path = std::env::temp_dir().join(format!("noted-test-{}-{name}", std::process::id()));
-        fs::create_dir_all(&path).unwrap();
-        path
-    }
+    use super::{test_folder as folder, *};
 
     #[test]
     fn saving_keeps_foreign_changes_and_line_endings() {

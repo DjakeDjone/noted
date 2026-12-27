@@ -579,7 +579,7 @@ fn find_pattern<'a>(bodies: impl Iterator<Item = &'a Body>, regex: &regex::Regex
             next_line = end + 1;
             // Only the part on its first line is highlighted.
             let shown = found.start()..found.end().min(end);
-            let mut line = show_line(body, start..end, &[&body.lower[shown.clone()]]);
+            let mut line = show_line(body, start..end, &[&body.lower[shown]]);
             if let Target::Line { found: range, .. } = &mut line.target {
                 *range = found.range();
             }

@@ -1,13 +1,8 @@
 //! Suggests how the line goes on, as grey text after the caret (autocomplete/PLAN.md): a 230M-parameter model
 //! fine-tuned on notes, 144 MB, run on this computer by llama.cpp on one background thread.
 
-use crate::caption;
-use futures::{
-    FutureExt,
-    channel::oneshot,
-    future::Shared,
-};
-use gpui::{App, Global, Task};
+use crate::download::Model;
+use futures::channel::oneshot;
 use llama_cpp_2::{
     LogOptions,
     context::{LlamaContext, params::LlamaContextParams},
@@ -29,61 +24,16 @@ use std::{
     },
 };
 
-/// The commit of https://huggingface.co/DjakeDjones/noted-autocomplete-model the code below was written for.
-const REVISION: &str = "17d64792bbab29d9f6840e34c05b567b9082e08d";
-const FILE: &str = "noted-autocomplete-iq4_xs.gguf";
+pub static MODEL: Model = Model {
+    folder: "autocomplete",
+    repository: "DjakeDjones/noted-autocomplete-model",
+    revision: "17d64792bbab29d9f6840e34c05b567b9082e08d",
+    files: &[("noted-autocomplete-iq4_xs.gguf", 144_001_440)],
+};
 pub const SIZE: &str = "144 MB";
-const BYTES: u64 = 144_001_440;
 const CONTEXT: u32 = 2048;
 const MAX_TOKENS: usize = 24;
 const THREADS: i32 = 4;
-
-fn folder() -> PathBuf {
-    crate::notes::drafts_folder().with_file_name("autocomplete")
-}
-
-fn path() -> PathBuf {
-    folder().join(caption::local(REVISION, FILE))
-}
-
-pub fn downloaded() -> bool {
-    path().exists()
-}
-
-/// Gives the file of versions up to 0.2.0 its new name.
-pub fn adopt() {
-    caption::adopt_file(&folder(), REVISION, FILE, BYTES);
-}
-
-pub type Download = Shared<Task<Result<(), String>>>;
-struct Downloading(Download);
-impl Global for Downloading {}
-
-/// The model download: done at once if the model is here, else the one running, else a new one.
-pub fn download(cx: &mut App) -> Download {
-    if downloaded() {
-        return Task::ready(Ok(())).shared();
-    }
-    if let Some(Downloading(task)) = cx.try_global::<Downloading>()
-        && !matches!(task.peek(), Some(Err(_)))
-    {
-        return task.clone();
-    }
-    let url = format!("https://huggingface.co/DjakeDjones/noted-autocomplete-model/resolve/{REVISION}/{FILE}");
-    let task = cx
-        .background_executor()
-        .spawn(async move { caption::fetch(&folder(), REVISION, FILE, BYTES, &url).map_err(|error| error.to_string()) })
-        .shared();
-    cx.set_global(Downloading(task.clone()));
-    task
-}
-
-/// How far the running download is, from 0 to 1.
-pub fn progress(cx: &App) -> Option<f32> {
-    cx.try_global::<Downloading>().filter(|Downloading(task)| task.peek().is_none())?;
-    let bytes = fs::metadata(path().with_added_extension("part")).map_or(0, |metadata| metadata.len());
-    Some((bytes as f32 / BYTES as f32).min(1.))
-}
 
 struct Job {
     stable: String,
@@ -227,7 +177,7 @@ fn confident(logprobs: &[f32], threshold: f32) -> Option<[f64; 4]> {
 }
 
 fn feedback_file() -> PathBuf {
-    folder().join("feedback.jsonl")
+    MODEL.folder().join("feedback.jsonl")
 }
 
 /// Records whether the suggestion shown last was taken (Tab, Ctrl+Right, typed out) or dropped, once, with the text
@@ -306,7 +256,7 @@ pub fn backend() -> Option<&'static LlamaBackend> {
 fn run(inbox: mpsc::Receiver<Job>) {
     // Returning drops `inbox`, so every request resolves to nothing.
     let Some(backend) = backend() else { return };
-    let model = match LlamaModel::load_from_file(backend, path(), &LlamaModelParams::default()) {
+    let model = match LlamaModel::load_from_file(backend, MODEL.path(MODEL.files[0].0), &LlamaModelParams::default()) {
         Ok(model) => model,
         Err(error) => return eprintln!("can't load the autocomplete model: {error}"),
     };
